@@ -7,6 +7,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import serve
+import shifter_serve.engine as serve_engine
 
 
 class TestEngineCaps(unittest.TestCase):
@@ -20,8 +21,8 @@ class TestEngineCaps(unittest.TestCase):
     def start(self, hello):
         """Build an Engine against a fake worker that answers with `hello`."""
         self.proc = mock.Mock()
-        with mock.patch.object(serve.subprocess, "Popen", return_value=self.proc), \
-                mock.patch.object(serve.Engine, "read", return_value=hello):
+        with mock.patch.object(serve_engine.subprocess, "Popen", return_value=self.proc), \
+                mock.patch.object(serve_engine.Engine, "read", return_value=hello):
             return serve.Engine(self.model, 128, "build/engine")
 
     @staticmethod

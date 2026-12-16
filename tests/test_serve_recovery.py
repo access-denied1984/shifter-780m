@@ -136,8 +136,8 @@ class FakePopenFactory:
 
 def make_engine(test, procs):
     factory = FakePopenFactory(*procs)
-    for patcher in (mock.patch("serve.subprocess.Popen", factory),
-                    mock.patch("serve.model_fingerprint", lambda path: "fp")):
+    for patcher in (mock.patch("shifter_serve.engine.subprocess.Popen", factory),
+                    mock.patch("shifter_serve.engine.model_fingerprint", lambda path: "fp")):
         patcher.start()
         test.addCleanup(patcher.stop)
     return serve.Engine("model.gguf", 4096, "engine-bin", cache_dir="", spec_k=0), factory

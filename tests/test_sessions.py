@@ -20,6 +20,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import serve  # noqa: E402
+import shifter_serve.engine as serve_engine  # noqa: E402
 
 REAL_SLEEP = time.sleep
 
@@ -109,8 +110,8 @@ class SimWorker:
 
 def make_engine(workers, **kw):
     it = iter(workers)
-    with mock.patch.object(serve.subprocess, "Popen", side_effect=lambda *a, **k: next(it)), \
-         mock.patch.object(serve, "model_fingerprint", return_value="fp"):
+    with mock.patch.object(serve_engine.subprocess, "Popen", side_effect=lambda *a, **k: next(it)), \
+         mock.patch.object(serve_engine, "model_fingerprint", return_value="fp"):
         return serve.Engine("m", 200000, "engine", cache_dir="", spec_k=0, **kw)
 
 
@@ -188,7 +189,7 @@ class SessionTest(unittest.TestCase):
         e = make_engine([w], session_slots=1)
         a, b = convo(1, 3000), convo(2, 3000)
         self.prepare(e, w, a + [9], split=len(a))
-        with mock.patch.object(serve, "_mem_available_mib", return_value=200.0):
+        with mock.patch.object(serve_engine, "_mem_available_mib", return_value=200.0):
             self.prepare(e, w, b + [9], split=len(b))
         self.assertEqual(e.sessions, {})
 
@@ -199,7 +200,7 @@ class SessionTest(unittest.TestCase):
         self.prepare(e, w1, a + [9], split=len(a))
         self.prepare(e, w1, b + [9], split=len(b))
         self.assertEqual(len(e.sessions), 1)
-        with mock.patch.object(serve.subprocess, "Popen", return_value=w2):
+        with mock.patch.object(serve_engine.subprocess, "Popen", return_value=w2):
             e._recover("test")
         self.assertEqual(e.sessions, {})
         self.assertGreater(self.prepare(e, w2, a + [9, 1]), 3000)
@@ -241,10 +242,10 @@ class KvFormatTest(unittest.TestCase):
 class WatchdogTest(unittest.TestCase):
     def test_stalled_worker_is_killed_and_replaced(self):
         hung, fresh = SimWorker(hang_on=True), SimWorker()
-        with mock.patch.object(serve.time, "sleep", lambda s: REAL_SLEEP(0.01)):
+        with mock.patch.object(serve_engine.time, "sleep", lambda s: REAL_SLEEP(0.01)):
             e = make_engine([hung, fresh], stall_timeout=0.2)
             t0 = time.monotonic()
-            with mock.patch.object(serve.subprocess, "Popen", return_value=fresh):
+            with mock.patch.object(serve_engine.subprocess, "Popen", return_value=fresh):
                 with self.assertRaises(serve.WorkerFailure):
                     e.call(op="feed", ids=[1, 2])
         self.assertTrue(hung.killed.is_set())
@@ -260,7 +261,7 @@ class WatchdogTest(unittest.TestCase):
         # An input error (e.g. a prompt longer than the context) is a reply: the idle worker that sent
         # it must not be killed by the watchdog once the stall timeout has passed.
         w = SimWorker()
-        with mock.patch.object(serve.time, "sleep", lambda s: REAL_SLEEP(0.01)):
+        with mock.patch.object(serve_engine.time, "sleep", lambda s: REAL_SLEEP(0.01)):
             e = make_engine([w], stall_timeout=0.2)
             with self.assertRaises(serve.WorkerInputError):
                 e.call(op="too_long")
