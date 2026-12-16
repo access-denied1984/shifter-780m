@@ -145,6 +145,7 @@ WORKER_INPUT_ERRORS = (
     "next_spec before any feed",
     "unknown op ",
     "[json.exception.parse_error",
+    "token table: ",
 )
 
 
@@ -212,6 +213,8 @@ class Engine:
         self.stall_timeout = float(stall_timeout)
         self._busy_since = None  # monotonic time of the last worker output while a reply is awaited
         self.kv_row_bytes = 512
+        self.caps = {}
+        self.token_table = None  # {"bytes_b64", "special"}: resent to every replacement worker
         self._spawn()
         if self.kv_row_bytes != 512:
             # A snapshot only loads into an engine with the KV format that wrote it (ENGINE_KV_Q8).
@@ -233,6 +236,10 @@ class Engine:
             hello = self.read()
             self.capacity, self.vocab, self.spec_k, self.vision = self._parse_hello(hello, self.cmd[0])
             self.kv_row_bytes = int(hello.get("kv_row_bytes", 512))
+            # Optional protocol features: a stale binary only loses what needs them.
+            self.caps = dict(hello.get("caps") or {})
+            if self.token_table is not None and self.caps.get("tool_grammar"):
+                self._send_token_table(self._request)
         except WorkerInputError as e:
             # An error reply is never a hello; report it as the startup failure.
             self._retire_worker()
@@ -321,6 +328,23 @@ class Engine:
         except (OSError, ValueError) as e:
             raise WorkerFailure(f"engine write failed: {e}") from None
         return self.read()
+
+    def set_token_table(self, table, special):
+        """Give the worker (and every replacement) the token bytes its tool-call grammar matches."""
+        self.token_table = {"bytes_b64": [base64.b64encode(b).decode() for b in table], "special": list(special)}
+        if self.caps.get("tool_grammar"):
+            self._send_token_table(self.call)
+
+    def _send_token_table(self, send):
+        """A worker that refuses the table goes on without the tool-call grammar."""
+        try:
+            send(op="token_table", **self.token_table)
+        except WorkerInputError as e:
+            self.caps["tool_grammar"] = False
+            sys.stderr.write(f"engine: token table refused ({e}); tool calls are not constrained\n")
+
+    def grammar_ok(self):
+        return bool(self.caps.get("tool_grammar")) and self.token_table is not None
 
     def call(self, **req):
         if self.p is None:
@@ -987,7 +1011,7 @@ class Engine:
                     self.active = {}
 
     def generate(self, max_tokens, sampling, allow_spec=True, reasoning_budget=None,
-                 budget_active=None, budget_left=None):
+                 budget_active=None, budget_left=None, grammar=None):
         """Yield generated token ids. A stop token is yielded last, not consumed;
         the caller may stop iterating at any point.
 
@@ -999,9 +1023,11 @@ class Engine:
         sampled token pending and the worker refuses force_token while one is, so the
         last budget token (the pending one, if any) goes through plain `next` before
         the close is forced. Once the budget is inactive, decoding falls through to
-        uncapped speculative rounds for the rest of the reply."""
+        uncapped speculative rounds for the rest of the reply.
+
+        grammar (Model.tool_grammar) constrains tool calls in every sampled and drafted token."""
         self.last_spec = (0, 0, 0)
-        self.call(op="begin", stop=list(self.eos), **sampling)
+        self.call(op="begin", stop=list(self.eos), **sampling, **({"grammar": grammar} if grammar else {}))
         emitted = rounds = accepted = drafted = 0
         use_spec = self.spec_k > 0 and allow_spec
 
@@ -1059,6 +1085,76 @@ class Engine:
 
 TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)
 PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+
+# The Qwen XML tool-call form a template must write for the tool-call grammar (src/tool_grammar.hpp).
+TOOL_XML_RE = re.compile(r"<tool_call>(?:\\n|\n)<function=")
+TOOL_GRAMMAR_MAX_PARAMS = 64  # ToolSpec::kMaxParams
+
+
+def _byte_decoder():
+    """GPT-2 byte-level BPE: the unicode character each byte is spelled with -> the byte."""
+    bs = [*range(ord("!"), ord("~") + 1), *range(ord("\xa1"), ord("\xac") + 1), *range(ord("\xae"), ord("\xff") + 1)]
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+def token_byte_table(tokenizer_json, vocab):
+    """(bytes per token id, added token ids) of a byte-level BPE tokenizer, or None for any other kind.
+
+    The worker's tool-call grammar matches token bytes, so it needs this table once per worker."""
+    model, decoder = tokenizer_json.get("model") or {}, tokenizer_json.get("decoder") or {}
+    if model.get("type") != "BPE" or decoder.get("type") != "ByteLevel":
+        return None
+    dec = _byte_decoder()
+    table, added_ids = [b""] * vocab, []
+    for piece, tid in (model.get("vocab") or {}).items():
+        if 0 <= tid < vocab:
+            try:
+                table[tid] = bytes(dec[ch] for ch in piece)
+            except KeyError:
+                return None
+    for added in tokenizer_json.get("added_tokens") or []:
+        tid = added.get("id", -1)
+        if 0 <= tid < vocab:
+            table[tid] = added["content"].encode()
+            added_ids.append(tid)
+    return table, added_ids
+
+
+def tool_grammar_tools(tools):
+    """The grammar's tool list for a request's `tools`, or None when calls cannot be constrained
+    (no function tools, too many parameters, or a name the Qwen XML form cannot carry).
+
+    A tool's parameters are its schema's `properties` (any name with `additionalProperties: true`);
+    without `properties`, any name (none with `additionalProperties: false`)."""
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict) or t.get("type", "function") != "function":
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        name = fn.get("name")
+        if not isinstance(name, str) or not name or any(c in name for c in ">\n"):
+            return None
+        schema = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        extra = schema.get("additionalProperties")
+        if props and extra is not True:
+            params = [k for k in props if isinstance(k, str)]
+            if len(params) > TOOL_GRAMMAR_MAX_PARAMS or any(not k or any(c in k for c in ">\n<") for k in params):
+                return None
+        elif extra is False:
+            params = []
+        else:
+            params = None   # any parameter name
+        required = [r for r in schema.get("required") or [] if isinstance(r, str) and params and r in params]
+        out.append({"name": name, "params": params, "required": required})
+    return out or None
 
 
 def _is_string_schema(sch):
@@ -1420,6 +1516,8 @@ def _load_tokenizer(g, model_path):
 
 
 class Model:
+    tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
+
     def __init__(self, args):
         g = None
         if os.path.isdir(args.model):
@@ -1508,6 +1606,7 @@ class Model:
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+        self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -1521,6 +1620,42 @@ class Model:
             self._bg_thread.start()
         if g is not None:
             del g
+
+    def _init_tool_grammar(self, template_src, enabled):
+        """Token ids of the tool-call grammar for this model, or None (then calls are parsed as written).
+
+        Needs a template that writes Qwen XML calls, a single-token `<tool_call>`, a byte-level BPE
+        tokenizer and an engine with caps.tool_grammar; sends the engine the token table."""
+        if not enabled or not TOOL_XML_RE.search(template_src) or not self.engine.caps.get("tool_grammar"):
+            return None
+
+        def one(text):
+            ids = self.tok.encode(text, add_special_tokens=False).ids
+            return ids[0] if len(ids) == 1 and self.tok.decode(ids, skip_special_tokens=False) == text else None
+        base = {"trigger": one("<tool_call>"), "think_open": one("<think>"), "think_close": one("</think>")}
+        table = token_byte_table(json.loads(self.tok.to_str()), self.engine.vocab)
+        if base["trigger"] is None or table is None:
+            return None
+        token_bytes, added = table
+        # No control token may appear inside a call: the added tokens, whatever their `special` flag
+        # (GGUF vocabularies may mark them user-defined), and the stop and grammar tokens themselves.
+        special = set(added) | {t for t in base.values() if t is not None}
+        special |= {t for t in self.eos if 0 <= t < len(token_bytes)}
+        self.engine.set_token_table(token_bytes, sorted(special))
+        return base
+
+    def tool_grammar(self, body, prompt_ids):
+        """The worker grammar for a request: its tools and whether the prompt leaves a thinking block open."""
+        base = self.tool_grammar_base
+        if base is None or not body.get("tools") or body.get("tool_choice") == "none" or not self.engine.grammar_ok():
+            return None
+        tools = tool_grammar_tools(body.get("tools"))
+        if tools is None:
+            return None
+        # The prompt leaves a thinking block open when its last think tag is an opening one.
+        marks = (base["think_open"], base["think_close"])
+        last = next((t for t in reversed(prompt_ids) if t in marks), None)
+        return dict(base, in_think=last is not None and last == base["think_open"], tools=tools)
 
     def template_kwargs(self, body, ephemeral=False):
         def as_bool(v, name):
@@ -2220,7 +2355,8 @@ class Model:
                 gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
                                  reasoning_budget=force_token if budget is not None else None,
                                  budget_active=(lambda: budget["active"]) if budget is not None else None,
-                                 budget_left=(lambda: budget["left"]) if budget is not None else None)
+                                 budget_left=(lambda: budget["left"]) if budget is not None else None,
+                                 grammar=self.tool_grammar(body, prompt_ids))
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
@@ -2687,6 +2823,8 @@ def main():
                     help="Default thinking off when requests do not set enable_thinking or reasoning_effort")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="Strip <think> blocks from earlier turns (default keeps them for KV cache reuse)")
+    ap.add_argument("--no-tool-grammar", dest="tool_grammar", action="store_false",
+                    help="Do not constrain tool calls to the template's Qwen XML form (parse them as written)")
     ap.add_argument("--preempt", action="store_true",
                     help="A newer chat request stops the one in flight (prefill or decode) instead of "
                          "queueing behind it; the stopped request gets a request_superseded error. "
