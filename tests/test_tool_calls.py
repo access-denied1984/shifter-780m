@@ -10,7 +10,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import serve  # noqa: E402
+from shifter_serve.output import parse_tool_calls  # noqa: E402
 
 TOOLS = [
     {"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {
@@ -28,7 +28,7 @@ def call(name, **params):
 
 
 def args(text, tools=TOOLS):
-    _, calls = serve.parse_tool_calls(text, tools)
+    _, calls = parse_tool_calls(text, tools)
     return json.loads(calls[0]["function"]["arguments"])
 
 
@@ -56,7 +56,7 @@ class StringArgumentsTest(unittest.TestCase):
         self.assertEqual(args(call("write", content="42"), [None, "x", {"function": "y"}])["content"], 42)
 
     def test_multiple_calls_and_content(self):
-        content, calls = serve.parse_tool_calls("Hi " + call("write", path="a", content="1") + call("pick", n="2"), TOOLS)
+        content, calls = parse_tool_calls("Hi " + call("write", path="a", content="1") + call("pick", n="2"), TOOLS)
         self.assertEqual(content, "Hi")
         self.assertEqual([json.loads(c["function"]["arguments"]) for c in calls],
                          [{"path": "a", "content": "1"}, {"n": 2}])

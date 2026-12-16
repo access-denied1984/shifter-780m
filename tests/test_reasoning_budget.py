@@ -5,14 +5,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import serve
+from shifter_serve.engine import Engine
+from shifter_serve.generation import Model
 
 
 class TestReasoningBudget(unittest.TestCase):
     def run_budget(self, samples, spec_k=4, stop=None):
         calls = []
         samples = iter(samples)
-        engine = serve.Engine.__new__(serve.Engine)
+        engine = Engine.__new__(Engine)
         engine.eos, engine.spec_k, engine.capacity = {0}, spec_k, 32
         engine.lock, engine.tokens = threading.RLock(), []
         engine.last_cached_tokens, engine.last_cache = 0, "miss"
@@ -31,7 +32,7 @@ class TestReasoningBudget(unittest.TestCase):
             return {"tok": tok, "consumed": tok != 0, "pos": len(engine.tokens) + (tok != 0)}
 
         engine.call = call
-        model = serve.Model.__new__(serve.Model)
+        model = Model.__new__(Model)
         model.engine, model.eos = engine, engine.eos
         model.is_inkling, model.is_qwen4 = False, True
         model.sampling = lambda body: {}
@@ -70,7 +71,7 @@ class TestReasoningBudget(unittest.TestCase):
     def test_max_tokens_is_shared_across_the_switch(self):
         calls = []
         samples = iter([1, 2, 3])
-        engine = serve.Engine.__new__(serve.Engine)
+        engine = Engine.__new__(Engine)
         engine.eos, engine.spec_k, engine.tokens = {0}, 4, []
 
         def call(op, **kwargs):
@@ -93,7 +94,7 @@ class TestReasoningBudget(unittest.TestCase):
     def test_a_token_the_worker_did_not_commit_is_reported_as_such(self):
         # At the capacity edge next_spec returns a token with consumed false that isn't a stop
         # token; after the switch it must still come back as not consumed.
-        engine = serve.Engine.__new__(serve.Engine)
+        engine = Engine.__new__(Engine)
         engine.eos, engine.spec_k, engine.tokens = {0}, 4, []
         replies = iter([{"tok": 2, "consumed": True, "pos": 0},
                         {"toks": [3, 3], "consumed": [True, False], "pos": 0, "drafted": 1, "accepted": 1}])
@@ -161,13 +162,13 @@ class TestSpeculativeUnderBudget(unittest.TestCase):
 
     def run_model(self, samples, budget, spec_k=4):
         worker = FakeWorker(samples, spec_k)
-        engine = serve.Engine.__new__(serve.Engine)
+        engine = Engine.__new__(Engine)
         engine.eos, engine.spec_k, engine.capacity = {STOP}, spec_k, 64
         engine.lock, engine.tokens = threading.RLock(), []
         engine.last_cached_tokens, engine.last_cache = 0, "miss"
         engine.prepare = lambda *args, **kwargs: 0
         engine.call = worker
-        model = serve.Model.__new__(serve.Model)
+        model = Model.__new__(Model)
         model.engine, model.eos = engine, engine.eos
         model.is_inkling, model.is_qwen4 = False, True
         model.sampling = lambda body: {}

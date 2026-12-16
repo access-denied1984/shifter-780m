@@ -13,7 +13,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import compaction  # noqa: E402
-import serve  # noqa: E402
+from shifter_serve.http_api import Handler  # noqa: E402
 
 CHAT_BODY = {"messages": [{"role": "user", "content": "hi"}]}
 PREFILL_INFO = {
@@ -58,7 +58,7 @@ def make_model():
 
 def post_chat(body):
     data = json.dumps(body).encode()
-    handler = serve.Handler.__new__(serve.Handler)
+    handler = Handler.__new__(Handler)
     handler.path = "/v1/chat/completions"
     handler.requestline = "POST /v1/chat/completions HTTP/1.1"
     handler.request_version = "HTTP/1.1"

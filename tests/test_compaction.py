@@ -12,7 +12,8 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import compaction  # noqa: E402
-import serve  # noqa: E402
+from shifter_serve.http_api import Handler  # noqa: E402
+from shifter_serve.prompt import normalize_messages  # noqa: E402
 
 
 def make_tool_turn(turn_idx, user_text, tool_outputs, tool_name="read_file", target_path="src/main.cpp"):
@@ -297,7 +298,7 @@ class TestCompactionPolicyAndSawtooth(unittest.TestCase):
 
 class TestServeIntegrationAndQwen4Template(unittest.TestCase):
     def test_usage_reporting_flag(self):
-        handler = serve.Handler.__new__(serve.Handler)
+        handler = Handler.__new__(Handler)
         m = types.SimpleNamespace(
             compaction_config=compaction.CompactionConfig(mode="mask", report_effective_usage=False),
             stats={
@@ -351,14 +352,14 @@ class TestServeIntegrationAndQwen4Template(unittest.TestCase):
         for t in range(3):
             convo.extend(make_tool_turn(t, f"Task {t}", [f"line {i}\n" * 60 for i in range(2)]))
 
-        m1 = serve.normalize_messages(convo + [{"role": "user", "content": "Step A"}])
+        m1 = normalize_messages(convo + [{"role": "user", "content": "Step A"}])
         r1 = mgr.apply(m1, tools=tools)
         self.assertTrue(r1.applied)
         p1 = tmpl.render(messages=r1.messages, tools=tools, add_generation_prompt=True)
         ids1 = tok.encode(p1, add_special_tokens=False).ids
 
         # Follow-up request below re-compaction threshold must preserve exact token prefix up to generation prompt
-        m2 = serve.normalize_messages(convo + [{"role": "user", "content": "Step A"}, {"role": "assistant", "content": "OK"}, {"role": "user", "content": "Step B"}])
+        m2 = normalize_messages(convo + [{"role": "user", "content": "Step A"}, {"role": "assistant", "content": "OK"}, {"role": "user", "content": "Step B"}])
         r2 = mgr.apply(m2, tools=tools)
         self.assertFalse(r2.rebuilt)
         p2 = tmpl.render(messages=r2.messages, tools=tools, add_generation_prompt=True)
