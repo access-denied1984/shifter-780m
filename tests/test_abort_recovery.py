@@ -275,7 +275,6 @@ class TestAbortRecovery(unittest.TestCase):
         model.engine = self.e
         model.tok = types.SimpleNamespace(decode=lambda ids, **kw: "x" * len(ids))
         model.compaction_config = compaction.CompactionConfig(mode="off")
-        model.stats = {}
         model.prepare_chat = lambda body, ephemeral=False, tkw=None: (
             "hi", list(prompt_ids), [], ({}, {}, None, 0))
         model.template_kwargs = lambda body, ephemeral=False: {}
@@ -283,6 +282,14 @@ class TestAbortRecovery(unittest.TestCase):
         model.compute_splits = lambda body, ids, prep_ctx=None: (None, None, None, None)
         model.notify_turn_finished = lambda *a, **k: None
         model._count_text_tokens = lambda s: 0
+        captured_stats = []
+        run_model = model.run
+
+        def capture_stats(*args, **kwargs):
+            captured_stats.append(kwargs["stats_out"])
+            yield from run_model(*args, **kwargs)
+
+        model.run = capture_stats
 
         def handler(wfile):
             body = {"messages": [{"role": "user", "content": "hi"}],
@@ -313,7 +320,9 @@ class TestAbortRecovery(unittest.TestCase):
         data = out.getvalue()
         self.assertTrue(data.startswith(b"HTTP/1.1 200"), data[:80])
         self.assertIn(b"data: [DONE]", data)
-        self.assertEqual(model.stats["cache"], "live@%d" % len(first_ids))
+        self.assertEqual(len(captured_stats), 2)
+        self.assertIsNot(captured_stats[0], captured_stats[1])
+        self.assertEqual(captured_stats[-1]["cache"], "live@%d" % len(first_ids))
 
 
 class TestPreemptedHTTP(unittest.TestCase):
@@ -324,7 +333,17 @@ class TestPreemptedHTTP(unittest.TestCase):
             if seen is not None:
                 seen.append(serial)
             yield "partial", None
-            yield "", None if serial is not None else "stop"  # finish None = superseded
+            if serial is not None:
+                yield "", None  # finish None = superseded
+                return
+            stats_out = k.get("stats_out")
+            if stats_out is not None:
+                stats_out.update({
+                    "prompt_tokens": 2, "original_prompt_tokens": 2, "effective_prompt_tokens": 2,
+                    "prefilled": 2, "prefill_s": 0.01, "cache": "miss", "decode_s": 0.02,
+                    "tok_s": 50.0, "spec_str": "", "completion_tokens": 1, "cached_tokens": 0,
+                })
+            yield "", "stop"
 
         model = types.SimpleNamespace(
             name="stub",
@@ -334,9 +353,6 @@ class TestPreemptedHTTP(unittest.TestCase):
             prepare_chat=lambda body, ephemeral=False, tkw=None: ("hi", [1, 2], [], ({}, {}, None, 0)),
             compute_splits=lambda body, ids, prep_ctx=None: (None, None, None, None),
             run=run,
-            stats={"prompt_tokens": 2, "original_prompt_tokens": 2, "effective_prompt_tokens": 2,
-                   "prefilled": 2, "prefill_s": 0.01, "cache": "miss", "decode_s": 0.02,
-                   "tok_s": 50.0, "spec_str": "", "completion_tokens": 1, "cached_tokens": 0},
             compaction_config=compaction.CompactionConfig(mode="off"),
             _count_text_tokens=lambda s: 0,
             template_kwargs=lambda *a, **k: {},

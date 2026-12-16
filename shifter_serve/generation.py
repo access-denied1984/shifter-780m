@@ -815,11 +815,12 @@ class Model:
 
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
             skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None,
-            reasoning_budget=None, serial=None, preuser_split=None):
+            reasoning_budget=None, serial=None, preuser_split=None, *, stats_out=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout.
 
         reasoning_budget is None or (remaining_tokens, close_token_id); while it is
-        active, consumed samples are charged and the close token is forced at zero."""
+        active, consumed samples are charged and the close token is forced at zero.
+        stats_out, when given, receives the completed run's counters once under the lock."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
@@ -935,15 +936,17 @@ class Model:
                     newly_prefilled_tokens=fed,
                     background_compaction_tokens=bg_toks,
                 )
-            self.stats = {"prompt_tokens": eff_prompt_tokens,
-                          "original_prompt_tokens": orig_prompt_tokens,
-                          "effective_prompt_tokens": eff_prompt_tokens,
-                          "cached_tokens": e.last_cached_tokens,
-                          "prefilled": fed,
-                          "cache": e.last_cache,
-                          "completion_tokens": len(out), "prefill_s": t1 - t0,
-                          "decode_s": decode_s,
-                          "tok_s": len(out) / decode_s if len(out) else 0.0,
-                          "spec_str": spec_str,
-                          "compaction": comp_meta}
+            stats = {"prompt_tokens": eff_prompt_tokens,
+                     "original_prompt_tokens": orig_prompt_tokens,
+                     "effective_prompt_tokens": eff_prompt_tokens,
+                     "cached_tokens": e.last_cached_tokens,
+                     "prefilled": fed,
+                     "cache": e.last_cache,
+                     "completion_tokens": len(out), "prefill_s": t1 - t0,
+                     "decode_s": decode_s,
+                     "tok_s": len(out) / decode_s if len(out) else 0.0,
+                     "spec_str": spec_str,
+                     "compaction": comp_meta}
+            if stats_out is not None and finish is not None:
+                stats_out.update(stats)
             yield "", finish

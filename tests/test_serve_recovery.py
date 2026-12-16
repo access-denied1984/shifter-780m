@@ -658,9 +658,6 @@ def stream_model(run, prepare_chat=None):
         prepare_chat=prepare_chat or (lambda body, ephemeral=False, tkw=None: ("hi", [1, 2], [], ({}, {}, None, 0))),
         compute_splits=lambda body, ids, prep_ctx=None: (None, None, None, None),
         run=run,
-        stats={"prompt_tokens": 2, "original_prompt_tokens": 2, "effective_prompt_tokens": 2,
-               "prefilled": 2, "prefill_s": 0.01, "cache": "miss", "decode_s": 0.02,
-               "tok_s": 50.0, "spec_str": "", "completion_tokens": 1, "cached_tokens": 0},
         compaction_config=compaction.CompactionConfig(mode="off"),
         _count_text_tokens=lambda s: 0,
         template_kwargs=lambda *a, **k: {},
@@ -691,6 +688,13 @@ def failing_run(*a, **k):
 
 
 def ok_run(*a, **k):
+    stats_out = k.get("stats_out")
+    if stats_out is not None:
+        stats_out.update({
+            "prompt_tokens": 2, "original_prompt_tokens": 2, "effective_prompt_tokens": 2,
+            "prefilled": 2, "prefill_s": 0.01, "cache": "miss", "decode_s": 0.02,
+            "tok_s": 50.0, "spec_str": "", "completion_tokens": 1, "cached_tokens": 0,
+        })
     yield "hi", "stop"
 
 

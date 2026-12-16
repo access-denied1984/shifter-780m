@@ -38,10 +38,12 @@ class TestReasoningBudget(unittest.TestCase):
         model.sampling = lambda body: {}
         pieces = {1: "\ufffd", 2: "</think" + ">", 3: "answer"}
         model.tok = SimpleNamespace(decode=lambda ids, **kw: "".join(pieces[t] for t in ids))
-        output = list(model.run([], {"stop": stop} if stop else {}, reasoning_budget=(1, 2)))
+        stats = {}
+        output = list(model.run([], {"stop": stop} if stop else {}, reasoning_budget=(1, 2),
+                                stats_out=stats))
         self.assertEqual(output[-1], ("", "stop"))
         self.assertTrue("".join(text for text, _ in output).endswith("</think" + ">answer"))
-        self.assertEqual(model.stats["completion_tokens"], len(engine.tokens))
+        self.assertEqual(stats["completion_tokens"], len(engine.tokens))
         return calls, engine.tokens
 
     def test_exhaustion_forces_one_committed_close(self):
@@ -173,11 +175,12 @@ class TestSpeculativeUnderBudget(unittest.TestCase):
         model.is_inkling, model.is_qwen4 = False, True
         model.sampling = lambda body: {}
         model.tok = SimpleNamespace(decode=lambda ids, **kw: "".join(PIECES[t] for t in ids))
-        output = list(model.run([], {}, reasoning_budget=(budget, CLOSE)))
+        stats = {}
+        output = list(model.run([], {}, reasoning_budget=(budget, CLOSE), stats_out=stats))
         self.assertEqual(output[-1], ("", "stop"))
         answers = engine.tokens[engine.tokens.index(CLOSE) + 1:].count(ANSWER)
         self.assertTrue("".join(text for text, _ in output).endswith(PIECES[CLOSE] + "answer" * answers))
-        self.assertEqual(model.stats["completion_tokens"], len(engine.tokens))
+        self.assertEqual(stats["completion_tokens"], len(engine.tokens))
         return worker.calls, engine.tokens, engine.last_spec
 
     def test_rounds_stay_under_the_budget_then_the_close_is_forced(self):

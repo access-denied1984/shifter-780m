@@ -5,15 +5,19 @@ import io
 import json
 import os
 import sys
+import threading
 import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import compaction  # noqa: E402
+from shifter_serve.generation import Model  # noqa: E402
 from shifter_serve.http_api import Handler  # noqa: E402
+from shifter_serve.output import parse_tool_calls as real_parse_tool_calls  # noqa: E402
 
 CHAT_BODY = {"messages": [{"role": "user", "content": "hi"}]}
 PREFILL_INFO = {
@@ -33,6 +37,13 @@ def prefilling_run(*args, **kwargs):
     on_progress = kwargs.get("on_progress")
     if on_progress is not None:
         on_progress(dict(PREFILL_INFO))
+    stats_out = kwargs.get("stats_out")
+    if stats_out is not None:
+        stats_out.update({
+            "prompt_tokens": 2, "original_prompt_tokens": 2, "effective_prompt_tokens": 2,
+            "prefilled": 2, "prefill_s": 0.01, "cache": "miss", "decode_s": 0.02,
+            "tok_s": 50.0, "spec_str": "", "completion_tokens": 1, "cached_tokens": 0,
+        })
     yield "hi", "stop"
 
 
@@ -45,9 +56,6 @@ def make_model():
         prepare_chat=lambda body, ephemeral=False, tkw=None: ("hi", [1, 2], [], ({}, {}, None, 0)),
         compute_splits=lambda body, ids, prep_ctx=None: (None, None, None, None),
         run=prefilling_run,
-        stats={"prompt_tokens": 2, "original_prompt_tokens": 2, "effective_prompt_tokens": 2,
-               "prefilled": 2, "prefill_s": 0.01, "cache": "miss", "decode_s": 0.02,
-               "tok_s": 50.0, "spec_str": "", "completion_tokens": 1, "cached_tokens": 0},
         compaction_config=compaction.CompactionConfig(mode="off"),
         _count_text_tokens=lambda s: 0,
         template_kwargs=lambda *a, **k: {},
@@ -56,7 +64,7 @@ def make_model():
     )
 
 
-def post_chat(body):
+def post_chat(body, model=None):
     data = json.dumps(body).encode()
     handler = Handler.__new__(Handler)
     handler.path = "/v1/chat/completions"
@@ -68,9 +76,59 @@ def post_chat(body):
     handler.headers = {"Content-Length": str(len(data))}
     handler.rfile = io.BytesIO(data)
     handler.wfile = io.BytesIO()
-    handler.model = make_model()
+    handler.model = model if model is not None else make_model()
     handler.do_POST()
     return handler.wfile.getvalue()
+
+
+class ScriptedEngine:
+    def __init__(self, runs):
+        self.runs = list(runs)
+        self.current = None
+        self.lock = threading.Lock()
+        self.capacity = 4096
+        self.preempt = False
+        self.last_cached_tokens = 0
+        self.last_cache = "miss"
+        self.last_spec = (0, 0, 0)
+
+    def begin_fg_wait(self):
+        return None
+
+    def end_fg_wait(self):
+        return None
+
+    def prepare(self, prompt_ids, **kwargs):
+        self.current = self.runs.pop(0)
+        self.last_cached_tokens = self.current["cached_tokens"]
+        self.last_cache = self.current["cache"]
+        return self.current["prefilled"]
+
+    def generate(self, limit, sampling, **kwargs):
+        for tok in self.current["tokens"]:
+            yield tok
+
+
+def make_run_model(runs, prompts):
+    model = Model.__new__(Model)
+    model.name = "stub"
+    model.is_inkling = False
+    model.is_qwen4 = False
+    model.eos = {9}
+    model.engine = ScriptedEngine(runs)
+    model.tok = types.SimpleNamespace(
+        decode=lambda ids, **kw: "".join(chr(65 + i) for i in ids))
+    model.sampling = lambda body: {}
+    prompt_iter = iter(prompts)
+    model.prepare_chat = lambda body, ephemeral=False, tkw=None: (
+        "hi", list(next(prompt_iter)), [], ({}, {}, None, 0))
+    model.compute_splits = lambda body, ids, prep_ctx=None: (None, None, None, None)
+    model.template_kwargs = lambda *a, **k: {}
+    model.chat_reasoning_budget = lambda *a, **k: -1
+    model.notify_turn_finished = lambda *a, **k: None
+    model.compaction_config = compaction.CompactionConfig(mode="off")
+    model._count_text_tokens = lambda text: len(text.split())
+    return model
 
 
 def split_response(raw):
@@ -149,6 +207,44 @@ class TestUsageContract(unittest.TestCase):
             "prompt_tokens": 2,
             "completion_tokens": 1,
             "total_tokens": 3,
+            "prompt_tokens_details": {"cached_tokens": 0},
+            "completion_tokens_details": {"reasoning_tokens": 0},
+        })
+
+    def test_later_run_in_usage_gap_does_not_change_prior_usage(self):
+        model = make_run_model(
+            runs=(
+                {"tokens": [3, 4, 9], "prefilled": 2, "cached_tokens": 0, "cache": "miss"},
+                {"tokens": [5, 6, 7, 9], "prefilled": 1, "cached_tokens": 7, "cache": "live@7"},
+            ),
+            prompts=([1, 2], [1, 2, 3, 4]),
+        )
+        nested = {}
+        first_call = [True]
+
+        def parse_and_interleave(text, tools):
+            if first_call[0]:
+                first_call[0] = False
+                nested["raw"] = post_chat(dict(CHAT_BODY), model=model)
+            return real_parse_tool_calls(text, tools)
+
+        with mock.patch("shifter_serve.http_api.parse_tool_calls",
+                        side_effect=parse_and_interleave):
+            first_raw = post_chat(dict(CHAT_BODY), model=model)
+
+        first_usage = json.loads(split_response(first_raw)[1])["usage"]
+        second_usage = json.loads(split_response(nested["raw"])[1])["usage"]
+        self.assertEqual(second_usage, {
+            "prompt_tokens": 4,
+            "completion_tokens": 3,
+            "total_tokens": 7,
+            "prompt_tokens_details": {"cached_tokens": 7},
+            "completion_tokens_details": {"reasoning_tokens": 0},
+        })
+        self.assertEqual(first_usage, {
+            "prompt_tokens": 2,
+            "completion_tokens": 2,
+            "total_tokens": 4,
             "prompt_tokens_details": {"cached_tokens": 0},
             "completion_tokens_details": {"reasoning_tokens": 0},
         })

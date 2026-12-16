@@ -301,23 +301,23 @@ class TestServeIntegrationAndQwen4Template(unittest.TestCase):
         handler = Handler.__new__(Handler)
         m = types.SimpleNamespace(
             compaction_config=compaction.CompactionConfig(mode="mask", report_effective_usage=False),
-            stats={
-                "effective_prompt_tokens": 16000,
-                "original_prompt_tokens": 32000,
-                "cached_tokens": 12000,
-                "completion_tokens": 120,
-                "compaction": {"mode": "mask", "applied": True},
-            },
             _count_text_tokens=lambda s: len(s.split()),
         )
-        u_orig = handler._build_usage(m, "some thought")
+        stats = {
+            "effective_prompt_tokens": 16000,
+            "original_prompt_tokens": 32000,
+            "cached_tokens": 12000,
+            "completion_tokens": 120,
+            "compaction": {"mode": "mask", "applied": True},
+        }
+        u_orig = handler._build_usage(m, stats, "some thought")
         self.assertEqual(u_orig["prompt_tokens"], 32000)
         self.assertEqual(u_orig["prompt_tokens_details"]["cached_tokens"], 12000)
         self.assertEqual(u_orig["completion_tokens_details"]["reasoning_tokens"], 2)
         self.assertIn("shifter_compaction", u_orig)
 
         m.compaction_config.report_effective_usage = True
-        u_eff = handler._build_usage(m, "some thought")
+        u_eff = handler._build_usage(m, stats, "some thought")
         self.assertEqual(u_eff["prompt_tokens"], 16000)
 
     def test_qwen4_jinja_template_renders_and_preserves_prefix(self):

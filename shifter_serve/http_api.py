@@ -153,23 +153,23 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as e:
             raise ClientGone from e
 
-    def _build_usage(self, m, reasoning_text):
-        eff_toks = m.stats["effective_prompt_tokens"]
-        orig_toks = m.stats["original_prompt_tokens"]
+    def _build_usage(self, m, stats, reasoning_text):
+        eff_toks = stats["effective_prompt_tokens"]
+        orig_toks = stats["original_prompt_tokens"]
         report_eff = m.compaction_config.report_effective_usage
         prompt_toks = eff_toks if report_eff else orig_toks
-        comp_toks = m.stats["completion_tokens"]
+        comp_toks = stats["completion_tokens"]
         r_clean = (reasoning_text or "").strip("\n")
         reasoning_toks = m._count_text_tokens(r_clean) if r_clean else 0
         usage = {
             "prompt_tokens": prompt_toks,
             "completion_tokens": comp_toks,
             "total_tokens": prompt_toks + comp_toks,
-            "prompt_tokens_details": {"cached_tokens": m.stats["cached_tokens"]},
+            "prompt_tokens_details": {"cached_tokens": stats["cached_tokens"]},
             "completion_tokens_details": {"reasoning_tokens": reasoning_toks},
         }
-        if m.stats.get("compaction") is not None:
-            usage["shifter_compaction"] = m.stats["compaction"]
+        if stats.get("compaction") is not None:
+            usage["shifter_compaction"] = stats["compaction"]
         return usage
 
     def chat(self, body):
@@ -195,6 +195,7 @@ class Handler(BaseHTTPRequestHandler):
             if close_token is not None:
                 budget = (cap, close_token)
         comp_ctx = (prep_ctx[2], prep_ctx[3])
+        stats = {}
         thinking = prompt.endswith(("<think>\n", "<think>"))
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
         base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": m.name}
@@ -223,7 +224,8 @@ class Handler(BaseHTTPRequestHandler):
             for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
                                     query_split=query_split, preuser_split=preuser_split,
                                     serial=serial, ephemeral=ephemeral,
-                                    on_progress=on_progress, images=images, comp_ctx=comp_ctx):
+                                    on_progress=on_progress, images=images, comp_ctx=comp_ctx,
+                                    stats_out=stats):
                 if fin:
                     finish = fin
                 if delta:
@@ -242,9 +244,9 @@ class Handler(BaseHTTPRequestHandler):
             calls = ip.calls
             if calls:
                 finish = "tool_calls"
-            usage = self._build_usage(m, reasoning)
+            usage = self._build_usage(m, stats, reasoning)
             sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
-                             "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % m.stats)
+                             "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % stats)
             if stream:
                 if calls:
                     self.sse(dict(base, choices=[{"index": 0, "delta": {"tool_calls": [
@@ -273,7 +275,7 @@ class Handler(BaseHTTPRequestHandler):
                                 query_split=query_split, preuser_split=preuser_split,
                                 serial=serial, ephemeral=ephemeral,
                                 on_progress=on_progress, images=images, comp_ctx=comp_ctx,
-                                reasoning_budget=budget):
+                                reasoning_budget=budget, stats_out=stats):
             text += delta
             if fin:
                 finish = fin
@@ -314,15 +316,15 @@ class Handler(BaseHTTPRequestHandler):
         content, calls = parse_tool_calls(content.strip("\n"), body.get("tools"))
         if calls:
             finish = "tool_calls"
-        usage = self._build_usage(m, reasoning)
-        if m.stats.get("compaction"):
-            cm = m.stats["compaction"]
+        usage = self._build_usage(m, stats, reasoning)
+        if stats.get("compaction"):
+            cm = stats["compaction"]
             comp_note = (f", compact orig={cm['original_prompt_tokens']} eff={cm['effective_prompt_tokens']} "
                          f"turns={cm['compacted_turns']}/{cm['completed_turns']} masked={cm['masked_tool_outputs']}")
         else:
             comp_note = ""
         sys.stderr.write(("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
-                          "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)" % m.stats)
+                          "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)" % stats)
                          + comp_note + "\n")
         if stream:
             if held and not in_think and not calls:
@@ -368,11 +370,12 @@ class Handler(BaseHTTPRequestHandler):
         m = self.model
         prompt = body["prompt"]
         ids = m.tok.encode(prompt, add_special_tokens=False).ids
+        stats = {}
         text, finish = "", None
-        for delta, fin in m.run(ids, body, skip_special_tokens=True):
+        for delta, fin in m.run(ids, body, skip_special_tokens=True, stats_out=stats):
             text += delta
             finish = fin or finish
         self.send_json(200, {"id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion",
                              "created": int(time.time()), "model": m.name,
                              "choices": [{"index": 0, "text": text, "finish_reason": finish}],
-                             "usage": {"prompt_tokens": len(ids), "completion_tokens": m.stats["completion_tokens"]}})
+                             "usage": {"prompt_tokens": len(ids), "completion_tokens": stats["completion_tokens"]}})
