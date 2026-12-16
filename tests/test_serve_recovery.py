@@ -580,6 +580,10 @@ class TestBackgroundCompaction(unittest.TestCase):
                          [{"op": "feed", "start": 0, "end": 1}])
         self.assertEqual([c["slot"] for c in engine.calls if c["op"] == "free_snapshot"],
                          [serve_engine.CAND_SLOT, serve_engine.FG_SAVE_SLOT])
+        checkpoint = {"op": "snapshot", "slot": serve_engine.CAND_SLOT, "kv": True}
+        free_cand = {"op": "free_snapshot", "slot": serve_engine.CAND_SLOT}
+        self.assertEqual(engine.calls.count(checkpoint), 1)
+        self.assertLess(engine.calls.index(checkpoint), engine.calls.index(free_cand))
         self.assertEqual(engine.live_owner, "active")
         self.assertEqual(engine.tokens, [])
 
