@@ -9,6 +9,7 @@ prepare() must leave the worker holding exactly the prompt."""
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -211,6 +212,30 @@ class KvFormatTest(unittest.TestCase):
         q8 = make_engine([SimWorker(kv_row_bytes=272)]).model_fp
         self.assertEqual(fp16, old)   # FP16 caches written before this change stay valid
         self.assertNotEqual(q8, fp16)
+
+    def test_model_fingerprint_is_content_addressed_not_path_or_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "a.gguf")
+            b = os.path.join(tmp, "b.gguf")
+            with open(a, "wb") as f:
+                f.write(b"weights-1")
+            fp = serve.model_fingerprint(a)
+            os.utime(a, (1000000000, 1000000000))
+            self.assertEqual(serve.model_fingerprint(a), fp)
+            with open(b, "wb") as f:
+                f.write(b"weights-1")
+            self.assertEqual(serve.model_fingerprint(b), fp)
+            with open(a, "wb") as f:
+                f.write(b"weights-2")
+            self.assertNotEqual(serve.model_fingerprint(a), fp)
+
+    def test_prefix_key_identifies_model_and_token_sequence(self):
+        key = serve.prefix_key("fp", [1, 2, 3])
+        self.assertEqual(serve.prefix_key("fp", [1, 2, 3]), key)
+        self.assertNotEqual(serve.prefix_key("other", [1, 2, 3]), key)
+        self.assertNotEqual(serve.prefix_key("fp", [1, 2, 4]), key)
+        self.assertNotEqual(serve.prefix_key("fp", [12, 3]), key)
+        self.assertNotEqual(serve.prefix_key("fp", [1, 23]), serve.prefix_key("fp", [12, 3]))
 
 
 class WatchdogTest(unittest.TestCase):

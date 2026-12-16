@@ -151,8 +151,11 @@ class TestWorkerRecovery(unittest.TestCase):
         engine.tokens = [5, 6]
         engine.active = {serve.ACTIVE_SYS_SLOT: [5]}
         engine.pinned = {0: {"tokens": [5], "key": "k", "last_used": 0.0}}
+        engine.sessions = {0: {"tokens": [5], "split": None, "last_used": 0.0}}
         engine.disk_pins = {"k": {"tokens": [5], "kv_path": "kv", "meta_path": "m", "updated": 0.0}}
+        engine.live_owner = "candidate"
         engine.fg_saved_tokens = [5, 6]
+        engine.prompt_snapshot = [5, 6]
         engine.begin_fg_wait()
 
         with self.assertRaises(serve.WorkerFailure) as caught:
@@ -166,7 +169,10 @@ class TestWorkerRecovery(unittest.TestCase):
         self.assertEqual(engine.tokens, [])
         self.assertEqual(engine.active, {})
         self.assertEqual(engine.pinned, {})
+        self.assertEqual(engine.sessions, {})
+        self.assertEqual(engine.live_owner, "active")
         self.assertIsNone(engine.fg_saved_tokens)
+        self.assertIsNone(engine.prompt_snapshot)
         self.assertEqual(engine.fg_waiting, 1)
         self.assertIn("k", engine.disk_pins)  # disk snapshots outlive the worker
         self.assertTrue(old.terminated)
@@ -232,6 +238,35 @@ class TestWorkerRecovery(unittest.TestCase):
                 self.assertFalse(proc.terminated)
                 self.assertEqual([r["op"] for r in proc.requests], ["feed"])
                 self.assertEqual(len(factory.calls), 1)
+
+    def test_input_error_keeps_worker_owned_snapshots_and_prompt_marker(self):
+        proc = FakeProcess([{"error": "context capacity exceeded"}])
+        engine, factory = make_engine(self, [proc])
+        pinned = {0: {"tokens": [1], "key": "k", "last_used": 0.0}}
+        sessions = {0: {"tokens": [1, 2], "split": None, "last_used": 0.0}}
+        engine.tokens = [1, 2]
+        engine.active = {serve.ACTIVE_SYS_SLOT: [1]}
+        engine.pinned = pinned
+        engine.sessions = sessions
+        engine.live_owner = "candidate"
+        engine.fg_saved_tokens = [1, 2]
+        engine.prompt_snapshot = [1, 2]
+
+        with self.assertRaises(serve.WorkerInputError):
+            engine.call(op="feed", ids=[1, 2])
+
+        self.assertEqual(engine.generation, 0)
+        self.assertEqual(engine.tokens, [])
+        self.assertEqual(engine.active, {})
+        self.assertEqual(engine.live_owner, "active")
+        self.assertIsNone(engine.fg_saved_tokens)
+        # The surviving worker still owns its snapshots and rewind point, unlike
+        # a WorkerFailure which clears all of them in _recover.
+        self.assertEqual(engine.prompt_snapshot, [1, 2])
+        self.assertEqual(engine.pinned, pinned)
+        self.assertEqual(engine.sessions, sessions)
+        self.assertFalse(proc.terminated)
+        self.assertEqual(len(factory.calls), 1)
 
     def test_ambiguous_worker_errors_retire_worker(self):
         # serve.py rejects both of these client-side, so a worker reply with one
@@ -376,6 +411,12 @@ class FakeBgEngine:
         if self.fail is not None:
             raise self.fail
 
+    def ensure_active_live(self):
+        self.calls.append({"op": "reset"})
+        self.tokens = []
+        self.active = {}
+        self.live_owner = "active"
+
 
 class RetireOnLock:
     """Reports the worker retiring while the background loop waits for Engine.lock."""
@@ -419,6 +460,14 @@ def make_bg_model(engine):
     model._bg_promoted_info = None
     model._render_and_encode = lambda *a, **k: ("", [1, 2, 3], [], None, None)
     return model, promote_calls
+
+
+def run_bg_steps(model, steps):
+    """Drive _bg_compaction_loop through steps event waits, then stop."""
+    ticks = iter([False] * steps + [True])
+    model._bg_event = types.SimpleNamespace(
+        wait=lambda timeout=None: setattr(model, "_bg_stop", next(ticks, True)),
+        clear=lambda: None)
 
 
 class TestBackgroundCompaction(unittest.TestCase):
@@ -504,6 +553,109 @@ class TestBackgroundCompaction(unittest.TestCase):
         self.assertIsNone(model._bg_candidate)
         self.assertEqual([c["op"] for c in engine.calls], ["free_snapshot"])
         self.assertEqual(promote_calls, [])
+
+    def test_low_memory_pauses_before_planning_candidate(self):
+        engine = FakeBgEngine(generation=0)
+        model, promote_calls = make_bg_model(engine)
+        model._bg_candidate = None
+        model.compaction_config.min_free_mib = 4096
+        planned = []
+        model.compactor.plan_candidate = lambda *a, **k: planned.append(a) or None
+        run_bg_steps(model, 1)
+
+        with mock.patch("serve._mem_available_mib", lambda: 1024.0):
+            model._bg_compaction_thread()
+
+        self.assertEqual(planned, [])
+        self.assertIsNone(model._bg_candidate)
+        self.assertEqual(engine.calls, [])
+        self.assertEqual(promote_calls, [])
+
+    def test_low_memory_mid_prefill_checkpoints_then_abandons_candidate(self):
+        engine = FakeBgEngine(generation=0)
+        model, promote_calls = make_bg_model(engine)
+        model.compaction_config.bg_chunk = 1
+        model.compaction_config.min_free_mib = 4096
+        run_bg_steps(model, 1)
+        readings = iter((8192.0, 8192.0, 1024.0, 1024.0))
+
+        with mock.patch("serve._mem_available_mib", lambda: next(readings)):
+            model._bg_compaction_thread()
+
+        self.assertIsNone(model._bg_candidate)
+        self.assertIsNone(model._bg_promoted_info)
+        self.assertEqual(promote_calls, [])
+        self.assertEqual([c for c in engine.calls if c["op"] == "feed"],
+                         [{"op": "feed", "start": 0, "end": 1}])
+        self.assertEqual([c["slot"] for c in engine.calls if c["op"] == "free_snapshot"],
+                         [serve.CAND_SLOT, serve.FG_SAVE_SLOT])
+        self.assertEqual(engine.live_owner, "active")
+        self.assertEqual(engine.tokens, [])
+
+    def test_foreground_wait_prevents_candidate_prefill(self):
+        engine = FakeBgEngine(generation=0)
+        engine.fg_waiting = 1
+        model, promote_calls = make_bg_model(engine)
+        run_bg_steps(model, 1)
+
+        with mock.patch("serve._mem_available_mib", lambda: 1e9):
+            model._bg_compaction_thread()
+
+        self.assertEqual(engine.calls, [])
+        self.assertEqual(promote_calls, [])
+        self.assertIsNotNone(model._bg_candidate)
+        self.assertEqual(model._bg_candidate["pos"], 0)
+
+    def test_foreground_wait_mid_prefill_yields_with_checkpoint(self):
+        engine = FakeBgEngine(generation=0)
+        model, promote_calls = make_bg_model(engine)
+        model.compaction_config.bg_chunk = 1
+        run_bg_steps(model, 1)
+        feeds = []
+
+        def feed_slice(toks, start, end, images=None):
+            feeds.append({"op": "feed", "start": start, "end": end})
+            engine.calls.append(feeds[-1])
+            engine.fg_waiting = 1
+
+        engine._feed_slice = feed_slice
+
+        with mock.patch("serve._mem_available_mib", lambda: 1e9):
+            model._bg_compaction_thread()
+
+        self.assertEqual(promote_calls, [])
+        self.assertIsNone(model._bg_promoted_info)
+        self.assertEqual(feeds, [{"op": "feed", "start": 0, "end": 1}])
+        self.assertEqual(model._bg_candidate["pos"], 1)
+        self.assertEqual(model._bg_candidate["tokens"], [1, 2, 3])
+        self.assertEqual(engine.calls[-1], {"op": "snapshot", "slot": serve.CAND_SLOT, "kv": True})
+        self.assertEqual(engine.fg_waiting, 1)
+
+    def test_foreground_wait_on_last_chunk_blocks_promotion(self):
+        engine = FakeBgEngine(generation=0)
+        model, promote_calls = make_bg_model(engine)
+        run_bg_steps(model, 1)
+        feeds = []
+
+        def feed_slice(toks, start, end, images=None):
+            feeds.append({"op": "feed", "start": start, "end": end})
+            engine.calls.append(feeds[-1])
+            engine.fg_waiting = 1
+
+        engine._feed_slice = feed_slice
+
+        with mock.patch("serve._mem_available_mib", lambda: 1e9):
+            model._bg_compaction_thread()
+
+        self.assertEqual(promote_calls, [])
+        self.assertIsNone(model._bg_promoted_info)
+        cand = model._bg_candidate
+        self.assertIsNotNone(cand)
+        self.assertEqual((cand["pos"], cand["tokens"]), (3, [1, 2, 3]))
+        self.assertEqual(feeds, [{"op": "feed", "start": 0, "end": 3}])
+        self.assertEqual(engine.calls[-1], {"op": "snapshot", "slot": serve.CAND_SLOT, "kv": True})
+        self.assertEqual(engine.tokens, [])  # promotion would have installed the candidate
+        self.assertEqual(engine.live_owner, "candidate")
 
 
 def stream_model(run, prepare_chat=None):
