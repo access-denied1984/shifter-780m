@@ -16,20 +16,17 @@ import base64
 import hashlib
 import io
 import json
-import math
 import os
 import re
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import uuid
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
-import sqref  # noqa: E402  (GGUF + embedded resources)
+from shifter_serve.paths import REPO_ROOT as HERE, sqref  # noqa: E402
 from compaction import (  # noqa: E402
     CompactionConfig,
     CompactionManager,
@@ -42,13 +39,30 @@ from compaction import (  # noqa: E402
     DEFAULT_START_TOKENS,
     DEFAULT_TARGET_TOKENS,
 )
+from shifter_serve.output import (  # noqa: E402
+    INKLING_TAGS,
+    InklingParser,
+    PARAM_RE,
+    TOOL_RE,
+    _is_string_schema,
+    _safe_tag_cut,
+    _string_params,
+    parse_tool_calls,
+)
+from shifter_serve.prompt import (  # noqa: E402
+    DEFAULT_IMAGE_MAX_TOKENS,
+    DEFAULT_IMAGE_MIN_PIXELS,
+    _extract_image_url,
+    _load_tokenizer,
+    fetch_image_bytes,
+    find_mmproj_file,
+    normalize_messages,
+    smart_resize_image,
+)
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 QWEN_EOS = (248046, 248044)     # <|im_end|>, <|endoftext|>
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
 QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
-DEFAULT_IMAGE_MIN_PIXELS = 65536
-DEFAULT_IMAGE_MAX_TOKENS = 4096
 
 
 PIN_SLOTS = 2          # full KV+state slots in GPU VRAM for reusable system+tools prefixes
@@ -1057,59 +1071,6 @@ class Engine:
                     return
 
 
-TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)
-PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
-
-
-def _is_string_schema(sch):
-    """True when a JSON schema accepts a string: type "string" (alone or in a type list), an
-    anyOf/oneOf branch that does, or an untyped enum of strings."""
-    if not isinstance(sch, dict):
-        return False
-    t = sch.get("type")
-    if t == "string" or (isinstance(t, list) and "string" in t):
-        return True
-    if any(_is_string_schema(b) for k in ("anyOf", "oneOf") for b in sch.get(k) or []):
-        return True
-    return t is None and bool(sch.get("enum")) and all(isinstance(e, str) for e in sch["enum"])
-
-
-def _string_params(tools):
-    """{tool name: names of its parameters whose schema accepts a string}."""
-    out = {}
-    for t in tools or []:
-        fn = t.get("function", t) if isinstance(t, dict) else {}
-        if not isinstance(fn, dict):
-            continue
-        props = (fn.get("parameters") or {}).get("properties") or {}
-        out[fn.get("name")] = {k for k, sch in props.items() if _is_string_schema(sch)}
-    return out
-
-
-def parse_tool_calls(text, tools=None):
-    # Parameter values are raw text in the Qwen XML format. Decode them as JSON (numbers, booleans,
-    # arrays, objects) except where the tool's schema says the parameter is a string: there "42",
-    # "true" or the body of a .json file must stay text (issue #14).
-    strings = _string_params(tools)
-    calls = []
-    for m in TOOL_RE.finditer(text):
-        args = {}
-        keep = strings.get(m.group(1).strip(), set())
-        for p in PARAM_RE.finditer(m.group(2)):
-            v = p.group(2)
-            if p.group(1) in keep:
-                args[p.group(1)] = v
-                continue
-            try:
-                args[p.group(1)] = json.loads(v)
-            except ValueError:
-                args[p.group(1)] = v
-        calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
-                      "function": {"name": m.group(1).strip(), "arguments": json.dumps(args, ensure_ascii=False)}})
-    content = TOOL_RE.sub("", text).strip() if calls else text
-    return content, calls
-
-
 def is_ephemeral_request(body):
     """Detect one-shot background utility prompts (e.g. OpenCode session titling)
     that should never be cached and don't need long chain-of-thought thinking."""
@@ -1138,285 +1099,6 @@ def is_ephemeral_request(body):
         or "output only a thread title" in text
         or ("generate a" in text and "title" in text and len(text) < 4000)
     )
-
-
-def find_mmproj_file(model_path):
-    abs_p = os.path.abspath(model_path)
-    dirs = [abs_p, os.path.dirname(abs_p), os.path.join(os.path.dirname(abs_p), "qwen4")] if os.path.isdir(abs_p) else [os.path.dirname(abs_p)]
-    for d in dirs:
-        for cand in ("mmproj-F16.gguf", "mmproj-BF16.gguf"):
-            p = os.path.join(d, cand)
-            if os.path.isfile(p):
-                return p
-    return ""
-
-
-def smart_resize_image(w, h, factor=32, min_pixels=DEFAULT_IMAGE_MIN_PIXELS, max_pixels=DEFAULT_IMAGE_MAX_TOKENS * 1024):
-    if w <= 0 or h <= 0:
-        raise ValueError("image dimensions must be positive")
-    h_bar = max(factor, round(h / factor) * factor)
-    w_bar = max(factor, round(w / factor) * factor)
-    if h_bar * w_bar > max_pixels:
-        beta = math.sqrt((h * w) / max_pixels)
-        h_bar = max(factor, math.floor(h / beta / factor) * factor)
-        w_bar = max(factor, math.floor(w / beta / factor) * factor)
-    elif h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (h * w))
-        h_bar = max(factor, math.ceil(h * beta / factor) * factor)
-        w_bar = max(factor, math.ceil(w * beta / factor) * factor)
-    return w_bar, h_bar
-
-
-def fetch_image_bytes(url, allow_local=False):
-    if url.startswith("data:"):
-        hdr, sep, payload = url.partition(",")
-        if not sep:
-            raise ValueError("invalid data: image URL")
-        if ";base64" in hdr.lower():
-            return base64.b64decode(payload)
-        raise ValueError("only base64 data: image URLs are supported")
-    if url.startswith(("http://", "https://")):
-        req = urllib.request.Request(url, headers={"User-Agent": "shifter-780m/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            data = r.read(64 * 1024 * 1024 + 1)
-        if len(data) > 64 * 1024 * 1024:
-            raise ValueError("remote image exceeds 64 MiB limit")
-        return data
-    if allow_local and (url.startswith("file://") or os.path.isfile(url)):
-        path = url[7:] if url.startswith("file://") else url
-        with open(path, "rb") as f:
-            return f.read()
-    raise ValueError(f"unsupported image URL scheme: {url[:32]!r}")
-
-
-def _extract_image_url(part):
-    if part.get("type") == "image_url":
-        iu = part.get("image_url")
-        if isinstance(iu, dict):
-            u = iu.get("url")
-            if isinstance(u, str) and u:
-                return u
-        elif isinstance(iu, str) and iu:
-            return iu
-    elif part.get("type") == "image":
-        for k in ("image", "image_url", "url"):
-            v = part.get(k)
-            if isinstance(v, str) and v:
-                return v
-            if isinstance(v, dict) and isinstance(v.get("url"), str) and v["url"]:
-                return v["url"]
-    raise ValueError("image content part missing valid URL")
-
-
-def normalize_messages(messages):
-    """Parse JSON-string tool_call arguments into dicts for the Qwen Jinja template."""
-    out = []
-    for msg in messages:
-        m = None
-        if msg.get("role") == "assistant" and "reasoning_content" not in msg and isinstance(msg.get("reasoning"), str):
-            m = dict(msg)
-            m["reasoning_content"] = msg["reasoning"]
-        if msg.get("tool_calls"):
-            m = dict(msg) if m is None else m
-            tcs = []
-            for tc in msg["tool_calls"]:
-                tc = dict(tc)
-                fn = tc.get("function")
-                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
-                    fn = dict(fn)
-                    try:
-                        parsed = json.loads(fn["arguments"]) if fn["arguments"].strip() else {}
-                        fn["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
-                    except ValueError:
-                        fn["arguments"] = {"raw": fn["arguments"]}
-                    tc["function"] = fn
-                elif isinstance(tc.get("arguments"), str):
-                    try:
-                        parsed = json.loads(tc["arguments"]) if tc["arguments"].strip() else {}
-                        tc["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
-                    except ValueError:
-                        tc["arguments"] = {"raw": tc["arguments"]}
-                tcs.append(tc)
-            m["tool_calls"] = tcs
-        out.append(m if m is not None else msg)
-    return out
-
-
-INKLING_TAGS = (
-    "<|message_model|>",
-    "<|content_thinking|>",
-    "<|content_text|>",
-    "<|content_invoke_tool_json|>",
-    "<|end_message|>",
-    "<|content_model_end_sampling|>",
-)
-
-
-def _safe_tag_cut(s, tags=INKLING_TAGS):
-    idx = s.rfind("<")
-    if idx < 0:
-        return len(s)
-    tail = s[idx:]
-    for tag in tags:
-        if tag.startswith(tail):
-            return idx
-    return len(s)
-
-
-class InklingParser:
-    """Incremental parser for Inkling-2-Mini typed control-token segments."""
-
-    def __init__(self, initial_mode="idle"):
-        self.buf = ""
-        self.mode = initial_mode
-        self.header = ""
-        self.reasoning = ""
-        self.content = ""
-        self.calls = []
-
-    def _find_next(self, tags):
-        best_i, best_t = -1, None
-        for tag in tags:
-            i = self.buf.find(tag)
-            if i >= 0 and (best_i < 0 or i < best_i):
-                best_i, best_t = i, tag
-        return best_i, best_t
-
-    def _record_tool(self, raw):
-        raw = raw.strip()
-        fn_name = self.header
-        fn_args = {}
-        try:
-            obj = json.loads(raw) if raw else {}
-            if isinstance(obj, dict):
-                fn_name = str(obj.get("name") or fn_name)
-                args = obj.get("args", obj.get("arguments", {}))
-                fn_args = args if isinstance(args, dict) else {"value": args}
-        except ValueError:
-            fn_args = {"raw": raw}
-        if fn_name:
-            self.calls.append({
-                "id": "call_" + uuid.uuid4().hex[:24],
-                "type": "function",
-                "function": {"name": fn_name, "arguments": json.dumps(fn_args, ensure_ascii=False)},
-            })
-
-    def feed(self, chunk):
-        self.buf += chunk
-        out = []
-        while self.buf:
-            if self.mode == "idle":
-                i, tag = self._find_next(INKLING_TAGS)
-                if i < 0:
-                    cut = _safe_tag_cut(self.buf)
-                    self.buf = self.buf[cut:]
-                    break
-                self.buf = self.buf[i + len(tag):]
-                if tag == "<|message_model|>":
-                    self.mode, self.header = "header", ""
-                elif tag == "<|content_thinking|>":
-                    self.mode = "thinking"
-                elif tag == "<|content_text|>":
-                    self.mode = "text"
-                elif tag == "<|content_invoke_tool_json|>":
-                    self.mode = "tool"
-            elif self.mode == "header":
-                i, tag = self._find_next(("<|content_thinking|>", "<|content_text|>",
-                                          "<|content_invoke_tool_json|>", "<|end_message|>",
-                                          "<|content_model_end_sampling|>"))
-                if i < 0:
-                    break
-                hdr = self.buf[:i]
-                self.buf = self.buf[i + len(tag):]
-                if tag == "<|content_thinking|>":
-                    self.mode = "thinking"
-                elif tag == "<|content_text|>":
-                    self.mode = "text"
-                elif tag == "<|content_invoke_tool_json|>":
-                    self.header = hdr.strip()
-                    self.mode = "tool"
-                else:
-                    self.mode = "idle"
-            elif self.mode in ("thinking", "text"):
-                i, tag = self._find_next(("<|end_message|>", "<|message_model|>",
-                                          "<|content_model_end_sampling|>"))
-                kind = "reasoning" if self.mode == "thinking" else "content"
-                if i >= 0:
-                    piece = self.buf[:i]
-                    self.buf = self.buf[i + len(tag):]
-                    if piece:
-                        out.append((kind, piece))
-                        if kind == "reasoning":
-                            self.reasoning += piece
-                        else:
-                            self.content += piece
-                    self.mode = "header" if tag == "<|message_model|>" else "idle"
-                    self.header = ""
-                else:
-                    cut = _safe_tag_cut(self.buf)
-                    if cut <= 0:
-                        break
-                    piece = self.buf[:cut]
-                    self.buf = self.buf[cut:]
-                    out.append((kind, piece))
-                    if kind == "reasoning":
-                        self.reasoning += piece
-                    else:
-                        self.content += piece
-                    break
-            elif self.mode == "tool":
-                i, tag = self._find_next(("<|end_message|>", "<|content_model_end_sampling|>"))
-                if i < 0:
-                    break
-                raw = self.buf[:i]
-                self.buf = self.buf[i + len(tag):]
-                self._record_tool(raw)
-                self.mode = "idle"
-                self.header = ""
-        return out
-
-    def finalize(self):
-        out = []
-        if self.buf:
-            if self.mode == "thinking":
-                out.append(("reasoning", self.buf))
-                self.reasoning += self.buf
-            elif self.mode == "text":
-                out.append(("content", self.buf))
-                self.content += self.buf
-            elif self.mode == "tool":
-                self._record_tool(self.buf)
-            self.buf = ""
-        return out
-
-
-def _load_tokenizer(g, model_path):
-    from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
-    if "resources.text.tokenizer.json" in g.table:
-        return sqref.tokenizer(g)
-    sidecar = os.path.join(os.path.dirname(os.path.abspath(model_path)), "tokenizer.json")
-    if os.path.isfile(sidecar):
-        return Tokenizer.from_file(sidecar)
-    tokens = g.meta.get("tokenizer.ggml.tokens")
-    merges = g.meta.get("tokenizer.ggml.merges")
-    if not tokens or not merges:
-        raise RuntimeError(f"no embedded or sidecar tokenizer found for {model_path}")
-    ttypes = g.meta.get("tokenizer.ggml.token_type") or []
-    vocab = {}
-    specials = []
-    for idx, tok in enumerate(tokens):
-        tt = ttypes[idx] if idx < len(ttypes) else 1
-        if tt in (3, 4):
-            specials.append(AddedToken(tok, special=(tt == 3), normalized=False))
-        else:
-            vocab[tok] = idx
-    pair_merges = [tuple(m.split(" ", 1)) for m in merges if " " in m]
-    tk = Tokenizer(models.BPE(vocab=vocab, merges=pair_merges))
-    tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tk.decoder = decoders.ByteLevel()
-    if specials:
-        tk.add_special_tokens(specials)
-    return tk
 
 
 class Model:
