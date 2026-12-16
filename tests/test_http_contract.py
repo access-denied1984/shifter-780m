@@ -64,11 +64,11 @@ def make_model():
     )
 
 
-def post_chat(body, model=None):
+def post_chat(body, model=None, path="/v1/chat/completions"):
     data = json.dumps(body).encode()
     handler = Handler.__new__(Handler)
-    handler.path = "/v1/chat/completions"
-    handler.requestline = "POST /v1/chat/completions HTTP/1.1"
+    handler.path = path
+    handler.requestline = "POST %s HTTP/1.1" % path
     handler.request_version = "HTTP/1.1"
     handler.command = "POST"
     handler.client_address = ("127.0.0.1", 51000)
@@ -128,6 +128,29 @@ def make_run_model(runs, prompts):
     model.notify_turn_finished = lambda *a, **k: None
     model.compaction_config = compaction.CompactionConfig(mode="off")
     model._count_text_tokens = lambda text: len(text.split())
+    return model
+
+
+def make_interleaving_model(counts, text, post, **attrs):
+    """Fake run that follows the stats_out contract, also writes a shared decoy
+    (model.stats), and issues a second request after the first run's stats are set."""
+    model = make_model()
+    pending = list(counts)
+
+    def run(*args, **kwargs):
+        prompt, completion, cached = pending.pop(0)
+        stats = {"prompt_tokens": prompt, "original_prompt_tokens": prompt,
+                 "effective_prompt_tokens": prompt, "prefilled": prompt, "prefill_s": 0.0,
+                 "cache": "miss", "decode_s": 0.0, "tok_s": 0.0, "spec_str": "",
+                 "completion_tokens": completion, "cached_tokens": cached}
+        kwargs["stats_out"].update(stats)
+        model.stats = dict(stats)
+        if pending:
+            post(model)
+        yield text, "stop"
+
+    model.run = run
+    model.__dict__.update(attrs)
     return model
 
 
@@ -212,42 +235,81 @@ class TestUsageContract(unittest.TestCase):
         })
 
     def test_later_run_in_usage_gap_does_not_change_prior_usage(self):
-        model = make_run_model(
-            runs=(
-                {"tokens": [3, 4, 9], "prefilled": 2, "cached_tokens": 0, "cache": "miss"},
-                {"tokens": [5, 6, 7, 9], "prefilled": 1, "cached_tokens": 7, "cache": "live@7"},
-            ),
-            prompts=([1, 2], [1, 2, 3, 4]),
-        )
-        nested = {}
-        first_call = [True]
+        def usage_of(raw, stream):
+            if stream:
+                return sse_events(raw)[-1]["usage"]
+            return json.loads(split_response(raw)[1])["usage"]
 
-        def parse_and_interleave(text, tools):
-            if first_call[0]:
-                first_call[0] = False
-                nested["raw"] = post_chat(dict(CHAT_BODY), model=model)
-            return real_parse_tool_calls(text, tools)
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                model = make_run_model(
+                    runs=(
+                        {"tokens": [3, 4, 9], "prefilled": 2, "cached_tokens": 0, "cache": "miss"},
+                        {"tokens": [5, 6, 7, 9], "prefilled": 1, "cached_tokens": 7, "cache": "live@7"},
+                    ),
+                    prompts=([1, 2], [1, 2, 3, 4]),
+                )
+                body = dict(CHAT_BODY, stream=stream)
+                nested = {}
+                first_call = [True]
 
-        with mock.patch("shifter_serve.http_api.parse_tool_calls",
-                        side_effect=parse_and_interleave):
-            first_raw = post_chat(dict(CHAT_BODY), model=model)
+                def parse_and_interleave(text, tools):
+                    if first_call[0]:
+                        first_call[0] = False
+                        nested["raw"] = post_chat(dict(body), model=model)
+                    return real_parse_tool_calls(text, tools)
 
-        first_usage = json.loads(split_response(first_raw)[1])["usage"]
-        second_usage = json.loads(split_response(nested["raw"])[1])["usage"]
-        self.assertEqual(second_usage, {
-            "prompt_tokens": 4,
-            "completion_tokens": 3,
-            "total_tokens": 7,
-            "prompt_tokens_details": {"cached_tokens": 7},
+                with mock.patch("shifter_serve.http_api.parse_tool_calls",
+                                side_effect=parse_and_interleave):
+                    first_raw = post_chat(dict(body), model=model)
+
+                self.assertEqual(usage_of(nested["raw"], stream), {
+                    "prompt_tokens": 4,
+                    "completion_tokens": 3,
+                    "total_tokens": 7,
+                    "prompt_tokens_details": {"cached_tokens": 7},
+                    "completion_tokens_details": {"reasoning_tokens": 0},
+                })
+                self.assertEqual(usage_of(first_raw, stream), {
+                    "prompt_tokens": 2,
+                    "completion_tokens": 2,
+                    "total_tokens": 4,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                    "completion_tokens_details": {"reasoning_tokens": 0},
+                })
+
+    def test_inkling_stream_usage_uses_request_local_stats(self):
+        post = lambda model: post_chat(dict(CHAT_BODY, stream=True), model=model)
+        model = make_interleaving_model(
+            [(11, 5, 3), (23, 8, 13)], "hi", post, is_inkling=True,
+            prepare_chat=lambda body, ephemeral=False, tkw=None: (
+                "p<|message_model|><|content_text|>", [1, 2], [], ({}, {}, None, 0)))
+
+        raw = post(model)
+
+        self.assertTrue(raw.startswith(b"HTTP/1.1 200"))
+        self.assertEqual(sse_events(raw)[-1]["usage"], {
+            "prompt_tokens": 11,
+            "completion_tokens": 5,
+            "total_tokens": 16,
+            "prompt_tokens_details": {"cached_tokens": 3},
             "completion_tokens_details": {"reasoning_tokens": 0},
         })
-        self.assertEqual(first_usage, {
-            "prompt_tokens": 2,
-            "completion_tokens": 2,
-            "total_tokens": 4,
-            "prompt_tokens_details": {"cached_tokens": 0},
-            "completion_tokens_details": {"reasoning_tokens": 0},
-        })
+
+    def test_raw_completion_usage_uses_request_local_stats(self):
+        post = lambda model: post_chat({"prompt": "hello"}, model=model, path="/v1/completions")
+        model = make_interleaving_model(
+            [(11, 5, 3), (23, 8, 13)], "hi", post,
+            tok=types.SimpleNamespace(
+                encode=lambda text, add_special_tokens=False: types.SimpleNamespace(ids=[1, 2, 3])))
+
+        raw = post(model)
+
+        head, body = split_response(raw)
+        self.assertTrue(head.startswith(b"HTTP/1.1 200"))
+        payload = json.loads(body)
+        self.assertEqual(payload["choices"][0]["text"], "hi")
+        self.assertEqual(payload["usage"], {"prompt_tokens": 3, "completion_tokens": 5})
 
 
 if __name__ == "__main__":
