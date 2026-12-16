@@ -74,11 +74,20 @@ class TestAbortRecovery(unittest.TestCase):
         self.e = serve_engine.Engine(model, 32768, self.engine_py, cache_dir="")
 
     def tearDown(self):
+        p = self.e.p
+        if p is None:
+            return
         try:
-            self.e.p.kill()
-            self.e.p.wait(timeout=5)
+            p.kill()
+            p.wait(timeout=5)
         except Exception:
             pass
+        finally:
+            for pipe in (p.stdin, p.stdout):
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
 
     def test_rollback_after_aborted_decode_keeps_live_cache(self):
         prompt = list(range(100, 200))
