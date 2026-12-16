@@ -247,6 +247,63 @@ class TestAbortRecovery(unittest.TestCase):
         self.assertEqual(self.e.prepare(p2), len(p2) - len(p1))
         self.assertEqual(self.e.last_cache, "live@%d" % len(p1))
 
+    def test_handler_disconnect_rolls_back_real_model_run(self):
+        class DisconnectWriter(io.BytesIO):
+            def write(self, data):
+                if b'"content"' in data:
+                    raise BrokenPipeError("client disconnected mid SSE")
+                return super().write(data)
+
+        first_ids = list(range(100, 140))
+        prompt_ids = list(first_ids)
+        model = serve.Model.__new__(serve.Model)
+        model.name = "stub"
+        model.is_inkling = False
+        model.is_qwen4 = False
+        model.eos = self.e.eos
+        model.engine = self.e
+        model.tok = types.SimpleNamespace(decode=lambda ids, **kw: "x" * len(ids))
+        model.compaction_config = compaction.CompactionConfig(mode="off")
+        model.stats = {}
+        model.prepare_chat = lambda body, ephemeral=False, tkw=None: (
+            "hi", list(prompt_ids), [], ({}, {}, None, 0))
+        model.template_kwargs = lambda body, ephemeral=False: {}
+        model.chat_reasoning_budget = lambda body, ephemeral: -1
+        model.compute_splits = lambda body, ids, prep_ctx=None: (None, None, None, None)
+        model.notify_turn_finished = lambda *a, **k: None
+        model._count_text_tokens = lambda s: 0
+
+        def handler(wfile):
+            body = {"messages": [{"role": "user", "content": "hi"}],
+                    "stream": True, "max_tokens": 3}
+            data = json.dumps(body).encode()
+            h = serve.Handler.__new__(serve.Handler)
+            h.path = "/v1/chat/completions"
+            h.requestline = "POST /v1/chat/completions HTTP/1.1"
+            h.request_version = "HTTP/1.1"
+            h.command = "POST"
+            h.client_address = ("127.0.0.1", 51000)
+            h.log_message = lambda *a: None
+            h.headers = {"Content-Length": str(len(data))}
+            h.rfile = io.BytesIO(data)
+            h.wfile = wfile
+            h.model = model
+            return h
+
+        handler(DisconnectWriter()).do_POST()
+        self.assertTrue(self.e.lock.acquire(blocking=False), "engine lock held after disconnect")
+        self.e.lock.release()
+        self.assertEqual(self.e.tokens, first_ids)
+        self.assertEqual(self.e.call(op="info")["pos"], len(first_ids))
+
+        prompt_ids[:] = first_ids + [300, 301]
+        out = io.BytesIO()
+        handler(out).do_POST()
+        data = out.getvalue()
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data[:80])
+        self.assertIn(b"data: [DONE]", data)
+        self.assertEqual(model.stats["cache"], "live@%d" % len(first_ids))
+
 
 class TestPreemptedHTTP(unittest.TestCase):
     """A superseded request gets an answer instead of a silent keep-alive hang."""
