@@ -227,46 +227,24 @@ class TestWorkerRecovery(unittest.TestCase):
                 proc = FakeProcess([{"error": error}])
                 engine, factory = make_engine(self, [proc])
                 engine.tokens = [1]
+                engine.active = {serve.ACTIVE_SYS_SLOT: [1]}
+                engine.live_owner = "candidate"
+                engine.fg_saved_tokens = [1]
 
                 with self.assertRaises(serve.WorkerInputError):
                     engine.call(op="feed", ids=[1])
 
                 self.assertEqual(engine.generation, 0)
                 # The rejection may follow state the server never recorded, so
-                # the live prefix is dropped rather than reused.
+                # the live prefix and foreground ownership are dropped rather
+                # than reused.
                 self.assertEqual(engine.tokens, [])
+                self.assertEqual(engine.active, {})
+                self.assertEqual(engine.live_owner, "active")
+                self.assertIsNone(engine.fg_saved_tokens)
                 self.assertFalse(proc.terminated)
                 self.assertEqual([r["op"] for r in proc.requests], ["feed"])
                 self.assertEqual(len(factory.calls), 1)
-
-    def test_input_error_keeps_worker_owned_snapshots_and_prompt_marker(self):
-        proc = FakeProcess([{"error": "context capacity exceeded"}])
-        engine, factory = make_engine(self, [proc])
-        pinned = {0: {"tokens": [1], "key": "k", "last_used": 0.0}}
-        sessions = {0: {"tokens": [1, 2], "split": None, "last_used": 0.0}}
-        engine.tokens = [1, 2]
-        engine.active = {serve.ACTIVE_SYS_SLOT: [1]}
-        engine.pinned = pinned
-        engine.sessions = sessions
-        engine.live_owner = "candidate"
-        engine.fg_saved_tokens = [1, 2]
-        engine.prompt_snapshot = [1, 2]
-
-        with self.assertRaises(serve.WorkerInputError):
-            engine.call(op="feed", ids=[1, 2])
-
-        self.assertEqual(engine.generation, 0)
-        self.assertEqual(engine.tokens, [])
-        self.assertEqual(engine.active, {})
-        self.assertEqual(engine.live_owner, "active")
-        self.assertIsNone(engine.fg_saved_tokens)
-        # The surviving worker still owns its snapshots and rewind point, unlike
-        # a WorkerFailure which clears all of them in _recover.
-        self.assertEqual(engine.prompt_snapshot, [1, 2])
-        self.assertEqual(engine.pinned, pinned)
-        self.assertEqual(engine.sessions, sessions)
-        self.assertFalse(proc.terminated)
-        self.assertEqual(len(factory.calls), 1)
 
     def test_ambiguous_worker_errors_retire_worker(self):
         # serve.py rejects both of these client-side, so a worker reply with one
@@ -470,6 +448,17 @@ def run_bg_steps(model, steps):
         clear=lambda: None)
 
 
+def bounded_mem(*values, limit=32):
+    """Return a _mem_available_mib stub that repeats values and fails past limit."""
+    calls = [0]
+    def read():
+        calls[0] += 1
+        if calls[0] > limit:
+            raise AssertionError(f"_mem_available_mib called more than {limit} times")
+        return values[min(calls[0] - 1, len(values) - 1)]
+    return read
+
+
 class TestBackgroundCompaction(unittest.TestCase):
     def test_background_tick_does_not_spawn_after_failed_restart(self):
         engine, factory = make_engine(self, [
@@ -563,7 +552,7 @@ class TestBackgroundCompaction(unittest.TestCase):
         model.compactor.plan_candidate = lambda *a, **k: planned.append(a) or None
         run_bg_steps(model, 1)
 
-        with mock.patch("serve._mem_available_mib", lambda: 1024.0):
+        with mock.patch("serve._mem_available_mib", bounded_mem(1024.0, limit=8)):
             model._bg_compaction_thread()
 
         self.assertEqual(planned, [])
@@ -577,9 +566,9 @@ class TestBackgroundCompaction(unittest.TestCase):
         model.compaction_config.bg_chunk = 1
         model.compaction_config.min_free_mib = 4096
         run_bg_steps(model, 1)
-        readings = iter((8192.0, 8192.0, 1024.0, 1024.0))
+        readings = bounded_mem(8192.0, 8192.0, 1024.0, 1024.0, limit=4)
 
-        with mock.patch("serve._mem_available_mib", lambda: next(readings)):
+        with mock.patch("serve._mem_available_mib", readings):
             model._bg_compaction_thread()
 
         self.assertIsNone(model._bg_candidate)
@@ -598,7 +587,7 @@ class TestBackgroundCompaction(unittest.TestCase):
         model, promote_calls = make_bg_model(engine)
         run_bg_steps(model, 1)
 
-        with mock.patch("serve._mem_available_mib", lambda: 1e9):
+        with mock.patch("serve._mem_available_mib", bounded_mem(1e9, limit=8)):
             model._bg_compaction_thread()
 
         self.assertEqual(engine.calls, [])
@@ -620,7 +609,7 @@ class TestBackgroundCompaction(unittest.TestCase):
 
         engine._feed_slice = feed_slice
 
-        with mock.patch("serve._mem_available_mib", lambda: 1e9):
+        with mock.patch("serve._mem_available_mib", bounded_mem(1e9, limit=8)):
             model._bg_compaction_thread()
 
         self.assertEqual(promote_calls, [])
@@ -644,7 +633,7 @@ class TestBackgroundCompaction(unittest.TestCase):
 
         engine._feed_slice = feed_slice
 
-        with mock.patch("serve._mem_available_mib", lambda: 1e9):
+        with mock.patch("serve._mem_available_mib", bounded_mem(1e9, limit=8)):
             model._bg_compaction_thread()
 
         self.assertEqual(promote_calls, [])

@@ -213,7 +213,7 @@ class KvFormatTest(unittest.TestCase):
         self.assertEqual(fp16, old)   # FP16 caches written before this change stay valid
         self.assertNotEqual(q8, fp16)
 
-    def test_model_fingerprint_is_content_addressed_not_path_or_mtime(self):
+    def test_model_fingerprint_ignores_path_and_mtime_and_detects_file_edit(self):
         with tempfile.TemporaryDirectory() as tmp:
             a = os.path.join(tmp, "a.gguf")
             b = os.path.join(tmp, "b.gguf")
