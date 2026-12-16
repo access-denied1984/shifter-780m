@@ -19,7 +19,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import serve  # noqa: E402
 import shifter_serve.engine as serve_engine  # noqa: E402
 
 REAL_SLEEP = time.sleep
@@ -112,7 +111,7 @@ def make_engine(workers, **kw):
     it = iter(workers)
     with mock.patch.object(serve_engine.subprocess, "Popen", side_effect=lambda *a, **k: next(it)), \
          mock.patch.object(serve_engine, "model_fingerprint", return_value="fp"):
-        return serve.Engine("m", 200000, "engine", cache_dir="", spec_k=0, **kw)
+        return serve_engine.Engine("m", 200000, "engine", cache_dir="", spec_k=0, **kw)
 
 
 SYS = list(range(1, 1001))  # shared system+tools prefix (pinned at sys_split)
@@ -182,7 +181,7 @@ class SessionTest(unittest.TestCase):
         short = SYS + [42] * 100
         self.prepare(e, w, short + [9], split=len(short))
         self.prepare(e, w, a + [9, 1, 2])
-        self.assertTrue(all(len(r["tokens"]) >= serve.SESSION_MIN_TOKENS for r in e.sessions.values()))
+        self.assertTrue(all(len(r["tokens"]) >= serve_engine.SESSION_MIN_TOKENS for r in e.sessions.values()))
 
     def test_low_memory_skips_parking(self):
         w = SimWorker()
@@ -220,23 +219,23 @@ class KvFormatTest(unittest.TestCase):
             b = os.path.join(tmp, "b.gguf")
             with open(a, "wb") as f:
                 f.write(b"weights-1")
-            fp = serve.model_fingerprint(a)
+            fp = serve_engine.model_fingerprint(a)
             os.utime(a, (1000000000, 1000000000))
-            self.assertEqual(serve.model_fingerprint(a), fp)
+            self.assertEqual(serve_engine.model_fingerprint(a), fp)
             with open(b, "wb") as f:
                 f.write(b"weights-1")
-            self.assertEqual(serve.model_fingerprint(b), fp)
+            self.assertEqual(serve_engine.model_fingerprint(b), fp)
             with open(a, "wb") as f:
                 f.write(b"weights-2")
-            self.assertNotEqual(serve.model_fingerprint(a), fp)
+            self.assertNotEqual(serve_engine.model_fingerprint(a), fp)
 
     def test_prefix_key_identifies_model_and_token_sequence(self):
-        key = serve.prefix_key("fp", [1, 2, 3])
-        self.assertEqual(serve.prefix_key("fp", [1, 2, 3]), key)
-        self.assertNotEqual(serve.prefix_key("other", [1, 2, 3]), key)
-        self.assertNotEqual(serve.prefix_key("fp", [1, 2, 4]), key)
-        self.assertNotEqual(serve.prefix_key("fp", [12, 3]), key)
-        self.assertNotEqual(serve.prefix_key("fp", [1, 23]), serve.prefix_key("fp", [12, 3]))
+        key = serve_engine.prefix_key("fp", [1, 2, 3])
+        self.assertEqual(serve_engine.prefix_key("fp", [1, 2, 3]), key)
+        self.assertNotEqual(serve_engine.prefix_key("other", [1, 2, 3]), key)
+        self.assertNotEqual(serve_engine.prefix_key("fp", [1, 2, 4]), key)
+        self.assertNotEqual(serve_engine.prefix_key("fp", [12, 3]), key)
+        self.assertNotEqual(serve_engine.prefix_key("fp", [1, 23]), serve_engine.prefix_key("fp", [12, 3]))
 
 
 class WatchdogTest(unittest.TestCase):
@@ -246,7 +245,7 @@ class WatchdogTest(unittest.TestCase):
             e = make_engine([hung, fresh], stall_timeout=0.2)
             t0 = time.monotonic()
             with mock.patch.object(serve_engine.subprocess, "Popen", return_value=fresh):
-                with self.assertRaises(serve.WorkerFailure):
+                with self.assertRaises(serve_engine.WorkerFailure):
                     e.call(op="feed", ids=[1, 2])
         self.assertTrue(hung.killed.is_set())
         self.assertLess(time.monotonic() - t0, 5)
@@ -263,7 +262,7 @@ class WatchdogTest(unittest.TestCase):
         w = SimWorker()
         with mock.patch.object(serve_engine.time, "sleep", lambda s: REAL_SLEEP(0.01)):
             e = make_engine([w], stall_timeout=0.2)
-            with self.assertRaises(serve.WorkerInputError):
+            with self.assertRaises(serve_engine.WorkerInputError):
                 e.call(op="too_long")
             REAL_SLEEP(0.6)
         self.assertFalse(w.killed.is_set())

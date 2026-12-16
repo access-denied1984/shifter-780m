@@ -13,7 +13,9 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import compaction  # noqa: E402
-import serve
+import shifter_serve.engine as serve_engine
+import shifter_serve.generation as serve_generation
+import shifter_serve.http_api as serve_http_api
 
 FAKE_ENGINE = r'''
 #!/usr/bin/env python3
@@ -69,7 +71,7 @@ class TestAbortRecovery(unittest.TestCase):
         with open(self.engine_py, "w") as f:
             f.write(FAKE_ENGINE.lstrip("\n"))
         os.chmod(self.engine_py, 0o755)
-        self.e = serve.Engine(model, 32768, self.engine_py, cache_dir="")
+        self.e = serve_engine.Engine(model, 32768, self.engine_py, cache_dir="")
 
     def tearDown(self):
         try:
@@ -105,16 +107,16 @@ class TestAbortRecovery(unittest.TestCase):
         prompt = list(range(100, 150))
         self.e.prepare(prompt)
         # Background compaction: save fg state, take over with candidate tokens.
-        self.e.call(op="snapshot", slot=serve.FG_SAVE_SLOT, kv=True)
+        self.e.call(op="snapshot", slot=serve_engine.FG_SAVE_SLOT, kv=True)
         self.e.fg_saved_tokens = list(prompt)
-        self.e.active = {serve.ACTIVE_SYS_SLOT: list(prompt[:30])}
+        self.e.active = {serve_engine.ACTIVE_SYS_SLOT: list(prompt[:30])}
         self.e.call(op="feed", ids=[7, 7, 7])
         self.e.live_owner = "candidate"
 
         self.e.ensure_active_live()
         self.assertEqual(self.e.tokens, prompt)
         self.assertEqual(self.e.live_owner, "active")
-        self.assertIn(serve.ACTIVE_SYS_SLOT, self.e.active)
+        self.assertIn(serve_engine.ACTIVE_SYS_SLOT, self.e.active)
         self.assertEqual(self.e.call(op="info")["pos"], len(prompt))
 
         # A request for another conversation still gets the sys snapshot back.
@@ -124,7 +126,7 @@ class TestAbortRecovery(unittest.TestCase):
         self.assertTrue(self.e.last_cache.startswith("snap@"), self.e.last_cache)
 
     def test_active_snapshots_cleared_when_fg_state_lost(self):
-        self.e.active = {serve.ACTIVE_SYS_SLOT: [1, 2, 3]}
+        self.e.active = {serve_engine.ACTIVE_SYS_SLOT: [1, 2, 3]}
         self.e.fg_saved_tokens = None
         self.e.live_owner = "candidate"
         self.e.ensure_active_live()
@@ -141,7 +143,7 @@ class TestAbortRecovery(unittest.TestCase):
     def test_chunked_feed_advances_progress_base(self):
         # Regression: chunked feeds must keep the cumulative progress base in
         # sync, or the prefill display freezes at the first chunk boundary.
-        prompt = list(range(100, 100 + 2 * serve.FEED_CHUNK + 100))
+        prompt = list(range(100, 100 + 2 * serve_engine.FEED_CHUNK + 100))
         self.e.preempt = True
         self.e._start_progress(len(prompt), 0, "miss")
         self.e._feed_range(prompt, 0, len(prompt))
@@ -149,7 +151,7 @@ class TestAbortRecovery(unittest.TestCase):
         self.e._finish_progress()
 
     def test_prefill_preemption_without_checkpoint_resets(self):
-        prompt = list(range(100, 100 + 2 * serve.FEED_CHUNK + 100))
+        prompt = list(range(100, 100 + 2 * serve_engine.FEED_CHUNK + 100))
         self.e.preempt = True
         n = {"calls": 0}
 
@@ -157,15 +159,15 @@ class TestAbortRecovery(unittest.TestCase):
             n["calls"] += 1
             return n["calls"] >= 2  # superseded after the second feed chunk
 
-        with self.assertRaises(serve.Preempted):
+        with self.assertRaises(serve_engine.Preempted):
             self.e.prepare(prompt, preempted=preempted)
         self.assertEqual(self.e.tokens, [])
         self.assertIsNone(self.e.prompt_snapshot)
         self.assertEqual(self.e.call(op="info")["pos"], 0)
 
     def test_prefill_preemption_restores_last_checkpoint(self):
-        prompt = list(range(100, 100 + 2 * serve.FEED_CHUNK + 100))
-        split = serve.FEED_CHUNK
+        prompt = list(range(100, 100 + 2 * serve_engine.FEED_CHUNK + 100))
+        split = serve_engine.FEED_CHUNK
         self.e.preempt = True
         n = {"calls": 0}
 
@@ -173,31 +175,31 @@ class TestAbortRecovery(unittest.TestCase):
             n["calls"] += 1
             return n["calls"] >= 3  # checkpoint feed + two chunks of the tail
 
-        with self.assertRaises(serve.Preempted):
+        with self.assertRaises(serve_engine.Preempted):
             self.e.prepare(prompt, split=split, preempted=preempted)
         # The engine rewound to the active_split checkpoint taken mid-prepare.
         self.assertEqual(self.e.tokens, prompt[:split])
         self.assertEqual(self.e.call(op="info")["pos"], split)
         self.assertIsNone(self.e.prompt_snapshot)
-        self.assertIn(serve.ACTIVE_SPLIT_SLOT, self.e.active)
+        self.assertIn(serve_engine.ACTIVE_SPLIT_SLOT, self.e.active)
 
     def test_feed_range_does_not_split_images(self):
         recorded = []
         self.e._feed_slice = lambda p, s, en, images=None: recorded.append((s, en))
         self.e.preempt = True
-        prompt = list(range(3 * serve.FEED_CHUNK))
-        images = [{"offset": serve.FEED_CHUNK - 96, "n_vis": 300,
+        prompt = list(range(3 * serve_engine.FEED_CHUNK))
+        images = [{"offset": serve_engine.FEED_CHUNK - 96, "n_vis": 300,
                    "width": 8, "height": 8, "rgb_b64": ""}]
         self.e._feed_range(prompt, 0, len(prompt), images=images)
         # First chunk boundary (4096) falls inside the image span [4000, 4300)
         # and must be extended past it.
-        self.assertEqual(recorded[0], (0, serve.FEED_CHUNK + 204))
-        self.assertEqual(recorded[1][0], serve.FEED_CHUNK + 204)
+        self.assertEqual(recorded[0], (0, serve_engine.FEED_CHUNK + 204))
+        self.assertEqual(recorded[1][0], serve_engine.FEED_CHUNK + 204)
 
     def test_no_chunking_without_preempt(self):
         # Regression: chunked feeds cost ~30% prefill throughput on the iGPU,
         # so without --preempt the prefill goes in a single feed call.
-        prompt = list(range(100, 100 + 2 * serve.FEED_CHUNK + 100))
+        prompt = list(range(100, 100 + 2 * serve_engine.FEED_CHUNK + 100))
         recorded = []
         self.e._feed_slice = lambda p, s, en, images=None: recorded.append((s, en))
         self.e.prepare(prompt)
@@ -208,7 +210,7 @@ class TestAbortRecovery(unittest.TestCase):
         self.e.active = {}
         recorded.clear()
         self.e.prepare(prompt)
-        expected_chunks = -(-len(prompt) // serve.FEED_CHUNK)  # ceil
+        expected_chunks = -(-len(prompt) // serve_engine.FEED_CHUNK)  # ceil
         self.assertEqual(len(recorded), expected_chunks)
 
     def test_custom_preempt_chunk_size(self):
@@ -230,7 +232,7 @@ class TestAbortRecovery(unittest.TestCase):
         self.e.call(op="feed", ids=answer)
         self.e.tokens = p1 + answer
         self.e.active = {}  # only the end-of-prompt rewind point is left
-        p2 = p1 + answer + list(range(1000, 1000 + 2 * serve.FEED_CHUNK))
+        p2 = p1 + answer + list(range(1000, 1000 + 2 * serve_engine.FEED_CHUNK))
         self.e.preempt = True
         n = {"calls": 0}
 
@@ -238,7 +240,7 @@ class TestAbortRecovery(unittest.TestCase):
             n["calls"] += 1
             return n["calls"] >= 1  # superseded after the first feed chunk
 
-        with self.assertRaises(serve.Preempted):
+        with self.assertRaises(serve_engine.Preempted):
             self.e.prepare(p2, preempted=preempted)
         self.assertEqual(self.e.tokens, p1)
         self.assertEqual(self.e.call(op="info")["pos"], len(p1))
@@ -256,7 +258,7 @@ class TestAbortRecovery(unittest.TestCase):
 
         first_ids = list(range(100, 140))
         prompt_ids = list(first_ids)
-        model = serve.Model.__new__(serve.Model)
+        model = serve_generation.Model.__new__(serve_generation.Model)
         model.name = "stub"
         model.is_inkling = False
         model.is_qwen4 = False
@@ -277,7 +279,7 @@ class TestAbortRecovery(unittest.TestCase):
             body = {"messages": [{"role": "user", "content": "hi"}],
                     "stream": True, "max_tokens": 3}
             data = json.dumps(body).encode()
-            h = serve.Handler.__new__(serve.Handler)
+            h = serve_http_api.Handler.__new__(serve_http_api.Handler)
             h.path = "/v1/chat/completions"
             h.requestline = "POST /v1/chat/completions HTTP/1.1"
             h.request_version = "HTTP/1.1"
@@ -334,7 +336,7 @@ class TestPreemptedHTTP(unittest.TestCase):
         )
         body = {"messages": [{"role": "user", "content": "hi"}], "stream": stream}
         data = json.dumps(body).encode()
-        h = serve.Handler.__new__(serve.Handler)
+        h = serve_http_api.Handler.__new__(serve_http_api.Handler)
         h.path = "/v1/chat/completions"
         h.requestline = "POST /v1/chat/completions HTTP/1.1"
         h.request_version = "HTTP/1.1"
