@@ -35,6 +35,7 @@ Key `serve.py` flags:
 - `--no-thinking` (default thinking off when requests omit `enable_thinking` / `reasoning_effort`)
 - `--reasoning-budget N` (Qwen4 reasoning token budget, default `-1` for unlimited)
 - `--no-preserve-thinking` (strip `<think>` blocks from earlier assistant turns instead of keeping them for KV prefix cache reuse)
+- `--no-tool-grammar` (do not constrain tool calls to the chat template's form; see [Tool calls](#tool-calls))
 - `--preempt` (a newer chat request stops the one in flight instead of queueing behind it; for a single interactive user whose client does not close abandoned streams)
 - `--preempt-chunk N` (tokens per feed call while `--preempt` is on, default 4096. Trade-off: cancel wait ≈ N ÷ prefill speed (4096 ≈ 7 s at ~650 tok/s), while each extra feed call costs ~5–10% prefill throughput on iGPUs; prefer a larger N like 8192 when long prefills are much more common than cancels)
 
@@ -68,6 +69,51 @@ Finite budgets only support the first Qwen4 prompt-opened block and the canonica
 Speculative decoding stays on under a budget when stops do not disable it. While the thinking block is open, each speculative round is capped at the remaining budget minus one token, because a round can leave one sampled token pending and a token can't be forced while one is; the last budget token is decoded plain (`next`) and the close is then forced. Once the close token is committed, rounds are uncapped for the answer. The close consumes a completion token, so leave enough `max_completion_tokens` for the close and an answer. EOS, a user stop, or capacity can end generation first, and an answer is not guaranteed.
 
 `serve.py` checks a `caps` handshake with the engine at startup, so rebuild `build/engine` with `make -j$(nproc)` after pulling; a stale binary makes the server refuse to start.
+
+## Tool calls
+
+Tool calls are written in the chat template's Qwen XML form and parsed back into OpenAI `tool_calls`:
+
+```text
+<tool_call>
+<function=read_file>
+<parameter=path>
+src/serve.cpp
+</parameter>
+</function>
+</tool_call>
+```
+
+A call the parser cannot read reaches the client as plain text and an agent loop usually stops there. Qwen4-35B-A3B
+does write such calls now and then, nearly always right after `<tool_call>` (`<tool_call>read_file>`,
+`<tool_call>read_file path="...">`). So when a request has `tools` and the template writes this form, the engine
+**constrains every tool call**, as llama.cpp's lazy grammars do. Outside a call and inside a thinking block decoding
+is untouched. Once `<tool_call>` is sampled, only the canonical form is allowed:
+
+- the function name is one of the request's `tools`;
+- parameter names come from that tool's schema `properties`, each at most once (any name when the schema has no
+  `properties` or sets `additionalProperties: true`; none with `additionalProperties: false` and no `properties`);
+- `</function>` comes only after every `required` parameter (`required` counts only with declared `properties`);
+- values are free text up to `</parameter>`;
+- no special token, so neither a stop token nor a second `<tool_call>` cuts a call short.
+
+The mask applies to drafted and verified tokens too, so speculative decoding stays lossless with respect to the
+constrained distribution. `tool_choice: "none"` turns it off for a request, `--no-tool-grammar` for the server.
+
+Measured on Qwen4-35B-A3B EXL3 4.17bpw and a Radeon 780M (only this model has been tested; the same template form
+on another model gets the grammar too):
+
+- 100 streamed agent turns of ~8K tokens at temperature 0.6: calls the parser could not read went from 3/100 to
+  0/100 (4/100 to 0/100 in an earlier run); the median turn took 12.3 s with and without the grammar.
+- Where the model writes valid calls anyway nothing changes: with a fixed `seed`, replies in four tool scenarios
+  (thinking on, two calls in one reply, a tool without parameters, an integer argument; 5 seeds each) were
+  byte-identical with and without the grammar. Prefill (~780 tok/s at 4K and 8K) and decode (~33 tok/s) speeds
+  without `tools` are the same.
+
+The engine matches calls on token bytes: `serve.py` sends the tokenizer's byte-level BPE table once per worker
+(`caps.tool_grammar`). Tokenizers of another kind, templates with another call form, tools with names the form cannot
+carry, a table the worker refuses, or an older engine binary fall back to unconstrained decoding. `make test-grammar`
+runs the grammar's and the masked sampler's unit tests on the CPU.
 
 ---
 

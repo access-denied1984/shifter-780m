@@ -1,5 +1,6 @@
 """Worker-process engine, its cache identity and the worker protocol."""
 
+import base64
 import hashlib
 import json
 import os
@@ -98,6 +99,7 @@ WORKER_INPUT_ERRORS = (
     "next_spec before any feed",
     "unknown op ",
     "[json.exception.parse_error",
+    "token table: ",
 )
 
 
@@ -165,6 +167,8 @@ class Engine:
         self.stall_timeout = float(stall_timeout)
         self._busy_since = None  # monotonic time of the last worker output while a reply is awaited
         self.kv_row_bytes = 512
+        self.caps = {}
+        self.token_table = None  # {"bytes_b64", "special"}: resent to every replacement worker
         self._spawn()
         if self.kv_row_bytes != 512:
             # A snapshot only loads into an engine with the KV format that wrote it (ENGINE_KV_Q8).
@@ -186,6 +190,10 @@ class Engine:
             hello = self.read()
             self.capacity, self.vocab, self.spec_k, self.vision = self._parse_hello(hello, self.cmd[0])
             self.kv_row_bytes = int(hello.get("kv_row_bytes", 512))
+            # Optional protocol features: a stale binary only loses what needs them.
+            self.caps = dict(hello.get("caps") or {})
+            if self.token_table is not None and self.caps.get("tool_grammar"):
+                self._send_token_table(self._request)
         except WorkerInputError as e:
             # An error reply is never a hello; report it as the startup failure.
             self._retire_worker()
@@ -274,6 +282,23 @@ class Engine:
         except (OSError, ValueError) as e:
             raise WorkerFailure(f"engine write failed: {e}") from None
         return self.read()
+
+    def set_token_table(self, table, special):
+        """Give the worker (and every replacement) the token bytes its tool-call grammar matches."""
+        self.token_table = {"bytes_b64": [base64.b64encode(b).decode() for b in table], "special": list(special)}
+        if self.caps.get("tool_grammar"):
+            self._send_token_table(self.call)
+
+    def _send_token_table(self, send):
+        """A worker that refuses the table goes on without the tool-call grammar."""
+        try:
+            send(op="token_table", **self.token_table)
+        except WorkerInputError as e:
+            self.caps["tool_grammar"] = False
+            sys.stderr.write(f"engine: token table refused ({e}); tool calls are not constrained\n")
+
+    def grammar_ok(self):
+        return bool(self.caps.get("tool_grammar")) and self.token_table is not None
 
     def call(self, **req):
         if self.p is None:
@@ -940,7 +965,7 @@ class Engine:
                     self.active = {}
 
     def generate(self, max_tokens, sampling, allow_spec=True, reasoning_budget=None,
-                 budget_active=None, budget_left=None):
+                 budget_active=None, budget_left=None, grammar=None):
         """Yield generated token ids. A stop token is yielded last, not consumed;
         the caller may stop iterating at any point.
 
@@ -952,9 +977,11 @@ class Engine:
         sampled token pending and the worker refuses force_token while one is, so the
         last budget token (the pending one, if any) goes through plain `next` before
         the close is forced. Once the budget is inactive, decoding falls through to
-        uncapped speculative rounds for the rest of the reply."""
+        uncapped speculative rounds for the rest of the reply.
+
+        grammar (Model.tool_grammar) constrains tool calls in every sampled and drafted token."""
         self.last_spec = (0, 0, 0)
-        self.call(op="begin", stop=list(self.eos), **sampling)
+        self.call(op="begin", stop=list(self.eos), **sampling, **({"grammar": grammar} if grammar else {}))
         emitted = rounds = accepted = drafted = 0
         use_spec = self.spec_k > 0 and allow_spec
 

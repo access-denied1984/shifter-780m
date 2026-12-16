@@ -43,6 +43,7 @@ from .prompt import (
     normalize_messages,
     smart_resize_image,
 )
+from .tool_grammar import TOOL_XML_RE, token_byte_table, tool_grammar_tools
 
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
 QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
@@ -52,6 +53,8 @@ BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compacti
 
 
 class Model:
+    tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
+
     def __init__(self, args):
         g = None
         if os.path.isdir(args.model):
@@ -140,6 +143,7 @@ class Model:
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+        self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -153,6 +157,42 @@ class Model:
             self._bg_thread.start()
         if g is not None:
             del g
+
+    def _init_tool_grammar(self, template_src, enabled):
+        """Token ids of the tool-call grammar for this model, or None (then calls are parsed as written).
+
+        Needs a template that writes Qwen XML calls, a single-token `<tool_call>`, a byte-level BPE
+        tokenizer and an engine with caps.tool_grammar; sends the engine the token table."""
+        if not enabled or not TOOL_XML_RE.search(template_src) or not self.engine.caps.get("tool_grammar"):
+            return None
+
+        def one(text):
+            ids = self.tok.encode(text, add_special_tokens=False).ids
+            return ids[0] if len(ids) == 1 and self.tok.decode(ids, skip_special_tokens=False) == text else None
+        base = {"trigger": one("<tool_call>"), "think_open": one("<think>"), "think_close": one("</think>")}
+        table = token_byte_table(json.loads(self.tok.to_str()), self.engine.vocab)
+        if base["trigger"] is None or table is None:
+            return None
+        token_bytes, added = table
+        # No control token may appear inside a call: the added tokens, whatever their `special` flag
+        # (GGUF vocabularies may mark them user-defined), and the stop and grammar tokens themselves.
+        special = set(added) | {t for t in base.values() if t is not None}
+        special |= {t for t in self.eos if 0 <= t < len(token_bytes)}
+        self.engine.set_token_table(token_bytes, sorted(special))
+        return base
+
+    def tool_grammar(self, body, prompt_ids):
+        """The worker grammar for a request: its tools and whether the prompt leaves a thinking block open."""
+        base = self.tool_grammar_base
+        if base is None or not body.get("tools") or body.get("tool_choice") == "none" or not self.engine.grammar_ok():
+            return None
+        tools = tool_grammar_tools(body.get("tools"))
+        if tools is None:
+            return None
+        # The prompt leaves a thinking block open when its last think tag is an opening one.
+        marks = (base["think_open"], base["think_close"])
+        last = next((t for t in reversed(prompt_ids) if t in marks), None)
+        return dict(base, in_think=last is not None and last == base["think_open"], tools=tools)
 
     def template_kwargs(self, body, ephemeral=False):
         def as_bool(v, name):
@@ -853,7 +893,8 @@ class Model:
                 gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
                                  reasoning_budget=force_token if budget is not None else None,
                                  budget_active=(lambda: budget["active"]) if budget is not None else None,
-                                 budget_left=(lambda: budget["left"]) if budget is not None else None)
+                                 budget_left=(lambda: budget["left"]) if budget is not None else None,
+                                 grammar=self.tool_grammar(body, prompt_ids))
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0

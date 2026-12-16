@@ -8,7 +8,8 @@
 namespace eng {
 
 SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> idMap,
-                       const SampleParams &p, const std::unordered_set<uint32_t> &seen) {
+                       const SampleParams &p, const std::unordered_set<uint32_t> &seen,
+                       const Allow *allow) {
   const uint32_t n = uint32_t(logits.size());
   const bool mapped = !idMap.empty();
   auto tokId = [&](uint32_t i) -> uint32_t { return mapped ? idMap[i] : i; };
@@ -25,6 +26,9 @@ SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> 
     return v;
   };
   SparseDist out;
+  auto better = [](const std::pair<float, uint32_t> &a, const std::pair<float, uint32_t> &b) {
+    return a.first > b.first || (a.first == b.first && a.second < b.second);
+  };
   if (p.temperature <= 0) {
     uint32_t best = tokId(0);
     float bv = value(0);
@@ -34,16 +38,53 @@ SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> 
       if (v > bv || (v == bv && tid < best))
         bv = v, best = tid;
     }
-    out.items.push_back({best, 1.0});
+    if (!allow || (*allow)(best)) {
+      out.items.push_back({best, 1.0});
+      return out;
+    }
+    // The argmax is not allowed: the best allowed token, by the same order (ties -> lowest id).
+    bool found = false;
+    std::pair<float, uint32_t> top{0.0f, 0};
+    for (uint32_t i = 0; i < n; ++i) {
+      std::pair<float, uint32_t> cand{value(i), tokId(i)};
+      if ((!found || better(cand, top)) && (*allow)(cand.second))
+        top = cand, found = true;
+    }
+    if (found)
+      out.items.push_back({top.second, 1.0});
     return out;
   }
   uint32_t k = p.topK ? std::min(p.topK, n) : std::min<uint32_t>(n, 1024);
-  std::vector<std::pair<float, uint32_t>> c(n);
-  for (uint32_t i = 0; i < n; ++i)
-    c[i] = {value(i), tokId(i)};
-  std::partial_sort(c.begin(), c.begin() + k, c.end(), [](auto &a, auto &b) {
-    return a.first > b.first || (a.first == b.first && a.second < b.second);
-  });
+  std::vector<std::pair<float, uint32_t>> c;
+  if (allow && allow->narrow) {
+    // Few tokens pass (a grammar inside a tool call): filter the whole vocabulary first.
+    for (uint32_t i = 0; i < n; ++i)
+      if ((*allow)(tokId(i)))
+        c.push_back({value(i), tokId(i)});
+  } else {
+    c.resize(n);
+    for (uint32_t i = 0; i < n; ++i)
+      c[i] = {value(i), tokId(i)};
+    if (allow) {
+      // Most tokens pass: keep the k best that do, looking among the best candidates first and
+      // checking every token only when too few of those are allowed.
+      const uint32_t m = std::min(n, std::max<uint32_t>(4 * k, 256));
+      std::partial_sort(c.begin(), c.begin() + m, c.end(), better);
+      std::vector<std::pair<float, uint32_t>> kept;
+      for (uint32_t i = 0; i < m && kept.size() < k; ++i)
+        if ((*allow)(c[i].second))
+          kept.push_back(c[i]);
+      if (kept.size() < k)
+        for (uint32_t i = m; i < n; ++i)
+          if ((*allow)(c[i].second))
+            kept.push_back(c[i]);
+      c = std::move(kept);
+    }
+  }
+  if (c.empty())
+    return out;   // nothing allowed
+  k = std::min<uint32_t>(k, uint32_t(c.size()));
+  std::partial_sort(c.begin(), c.begin() + k, c.end(), better);
   c.resize(k);
   double mx = c[0].first, z = 0;
   std::vector<double> pr(k);
@@ -133,8 +174,13 @@ bool verify_sample(uint32_t tok, const SparseDist &q, const SparseDist &p,
 }
 
 uint32_t sample(std::span<const float> logits, const SampleParams &p, std::mt19937_64 &rng,
-                const std::unordered_set<uint32_t> &seen) {
-  return draw_dist(sample_dist(logits, {}, p, seen), rng);
+                const std::unordered_set<uint32_t> &seen, const Allow *allow) {
+  SparseDist d = sample_dist(logits, {}, p, seen, allow);
+  // Nothing allowed: only a broken token table can do that (a byte-level vocabulary spells every byte), and
+  // the grammar then drops back to free decoding (ToolGrammar::force) rather than stall the request.
+  if (d.items.empty())
+    d = sample_dist(logits, {}, p, seen);
+  return draw_dist(d, rng);
 }
 
 float draft_confidence(std::span<const float> logits) {

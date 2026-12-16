@@ -3,6 +3,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <random>
 #include <span>
 #include <unordered_set>
@@ -20,11 +21,22 @@ struct SparseDist {
   std::vector<std::pair<uint32_t, double>> items; // (token_id, prob), normalized
 };
 
-uint32_t sample(std::span<const float> logits, const SampleParams &p, std::mt19937_64 &rng,
-                const std::unordered_set<uint32_t> &seen);
+// Which token ids may be sampled (a grammar); a null Allow* allows all. `narrow`: few tokens pass, so
+// the sampler filters the whole vocabulary first; otherwise it looks among the best candidates first.
+struct Allow {
+  std::function<bool(uint32_t)> test;
+  bool narrow = false;
+  bool operator()(uint32_t tok) const { return test(tok); }
+};
 
+uint32_t sample(std::span<const float> logits, const SampleParams &p, std::mt19937_64 &rng,
+                const std::unordered_set<uint32_t> &seen, const Allow *allow = nullptr);
+
+// With `allow`, the distribution is taken over the allowed tokens only (masked first, then top-k,
+// top-p and min-p over what is left); it is empty when no token of `logits` is allowed.
 SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> idMap,
-                       const SampleParams &p, const std::unordered_set<uint32_t> &seen);
+                       const SampleParams &p, const std::unordered_set<uint32_t> &seen,
+                       const Allow *allow = nullptr);
 uint32_t draw_dist(const SparseDist &d, std::mt19937_64 &rng);
 bool verify_sample(uint32_t tok, const SparseDist &q, const SparseDist &p,
                    std::mt19937_64 &rng, uint32_t &correction);

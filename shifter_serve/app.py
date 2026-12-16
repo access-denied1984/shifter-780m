@@ -62,6 +62,8 @@ def main():
                     help="Default thinking off when requests do not set enable_thinking or reasoning_effort")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="Strip <think> blocks from earlier turns (default keeps them for KV cache reuse)")
+    ap.add_argument("--no-tool-grammar", dest="tool_grammar", action="store_false",
+                    help="Do not constrain tool calls to the template's Qwen XML form (parse them as written)")
     ap.add_argument("--preempt", action="store_true",
                     help="A newer chat request stops the one in flight (prefill or decode) instead of "
                          "queueing behind it; the stopped request gets a request_superseded error. "
