@@ -476,7 +476,7 @@ class TestBackgroundCompaction(unittest.TestCase):
 
         model._bg_event = types.SimpleNamespace(wait=tick, clear=lambda: None)
 
-        with mock.patch("serve._mem_available_mib", lambda: 1e9):
+        with mock.patch("shifter_serve.generation._mem_available_mib", lambda: 1e9):
             model._bg_compaction_thread()
 
         self.assertEqual(len(factory.calls), 2)
@@ -486,7 +486,7 @@ class TestBackgroundCompaction(unittest.TestCase):
         engine = FakeBgEngine(generation=1)
         model, promote_calls = make_bg_model(engine)
 
-        with mock.patch("serve._mem_available_mib", lambda: 1e9):
+        with mock.patch("shifter_serve.generation._mem_available_mib", lambda: 1e9):
             model._bg_compaction_thread()
 
         self.assertIsNone(model._bg_candidate)
@@ -506,7 +506,7 @@ class TestBackgroundCompaction(unittest.TestCase):
                     wait=lambda timeout=None: setattr(model, "_bg_stop", next(ticks, True)),
                     clear=lambda: None)
 
-                with mock.patch("serve._mem_available_mib", lambda: 1e9):
+                with mock.patch("shifter_serve.generation._mem_available_mib", lambda: 1e9):
                     model._bg_compaction_thread()
 
                 self.assertTrue(model._bg_stop)
@@ -520,7 +520,7 @@ class TestBackgroundCompaction(unittest.TestCase):
         engine.fail = serve.WorkerFailure("engine exited")
         model, promote_calls = make_bg_model(engine)
 
-        with mock.patch("serve._mem_available_mib", lambda: 1e9):
+        with mock.patch("shifter_serve.generation._mem_available_mib", lambda: 1e9):
             model._bg_compaction_thread()
 
         self.assertTrue(model._bg_stop)  # the loop ran again after the failure
@@ -535,7 +535,7 @@ class TestBackgroundCompaction(unittest.TestCase):
         model, promote_calls = make_bg_model(engine)
         model._latest_convos = {"other": {"messages": [], "tools": None, "tkw": {}, "revision": 1}}
 
-        with mock.patch("serve._mem_available_mib", lambda: 1e9):
+        with mock.patch("shifter_serve.generation._mem_available_mib", lambda: 1e9):
             model._bg_compaction_thread()
 
         self.assertTrue(model._bg_stop)
@@ -552,7 +552,7 @@ class TestBackgroundCompaction(unittest.TestCase):
         model.compactor.plan_candidate = lambda *a, **k: planned.append(a) or None
         run_bg_steps(model, 1)
 
-        with mock.patch("serve._mem_available_mib", bounded_mem(1024.0, limit=8)):
+        with mock.patch("shifter_serve.generation._mem_available_mib", bounded_mem(1024.0, limit=8)):
             model._bg_compaction_thread()
 
         self.assertEqual(planned, [])
@@ -568,7 +568,7 @@ class TestBackgroundCompaction(unittest.TestCase):
         run_bg_steps(model, 1)
         readings = bounded_mem(8192.0, 8192.0, 1024.0, 1024.0, limit=4)
 
-        with mock.patch("serve._mem_available_mib", readings):
+        with mock.patch("shifter_serve.generation._mem_available_mib", readings):
             model._bg_compaction_thread()
 
         self.assertIsNone(model._bg_candidate)
@@ -587,7 +587,7 @@ class TestBackgroundCompaction(unittest.TestCase):
         model, promote_calls = make_bg_model(engine)
         run_bg_steps(model, 1)
 
-        with mock.patch("serve._mem_available_mib", bounded_mem(1e9, limit=8)):
+        with mock.patch("shifter_serve.generation._mem_available_mib", bounded_mem(1e9, limit=8)):
             model._bg_compaction_thread()
 
         self.assertEqual(engine.calls, [])
@@ -609,7 +609,7 @@ class TestBackgroundCompaction(unittest.TestCase):
 
         engine._feed_slice = feed_slice
 
-        with mock.patch("serve._mem_available_mib", bounded_mem(1e9, limit=8)):
+        with mock.patch("shifter_serve.generation._mem_available_mib", bounded_mem(1e9, limit=8)):
             model._bg_compaction_thread()
 
         self.assertEqual(promote_calls, [])
@@ -633,7 +633,7 @@ class TestBackgroundCompaction(unittest.TestCase):
 
         engine._feed_slice = feed_slice
 
-        with mock.patch("serve._mem_available_mib", bounded_mem(1e9, limit=8)):
+        with mock.patch("shifter_serve.generation._mem_available_mib", bounded_mem(1e9, limit=8)):
             model._bg_compaction_thread()
 
         self.assertEqual(promote_calls, [])

@@ -1,0 +1,949 @@
+"""Chat model metadata, chat templating and generation for shifter-780m."""
+
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+import threading
+import time
+import uuid
+from collections import OrderedDict
+
+from compaction import (
+    CompactionConfig,
+    CompactionManager,
+    DEFAULT_BG_CHUNK,
+    DEFAULT_MIN_FREE_MIB,
+    DEFAULT_MIN_SAVINGS,
+    DEFAULT_MIN_TOOL_TOKENS,
+    DEFAULT_PROTECT_TOKENS,
+    DEFAULT_START_TOKENS,
+    DEFAULT_TARGET_TOKENS,
+)
+from .engine import (
+    CAND_SLOT,
+    Engine,
+    FEED_CHUNK,
+    FG_SAVE_SLOT,
+    QWEN_EOS,
+    WorkerFailure,
+    WorkerInputError,
+    _mem_available_mib,
+)
+from .paths import sqref
+from .prompt import (
+    DEFAULT_IMAGE_MIN_PIXELS,
+    _extract_image_url,
+    _load_tokenizer,
+    fetch_image_bytes,
+    find_mmproj_file,
+    normalize_messages,
+    smart_resize_image,
+)
+
+INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
+QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
+
+
+BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compaction
+
+
+class Model:
+    def __init__(self, args):
+        g = None
+        if os.path.isdir(args.model):
+            with open(os.path.join(args.model, "config.json"), "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            mtype = str(cfg.get("model_type", "")).lower()
+            self.is_inkling = False
+            self.is_qwen4 = ("qwen4" in mtype)
+            self.eos = QWEN_EOS
+            from tokenizers import Tokenizer
+            tok_path = os.path.join(args.model, "tokenizer.json")
+            if not os.path.isfile(tok_path):
+                raise RuntimeError(f"tokenizer.json not found in {args.model}")
+            self.tok = Tokenizer.from_file(tok_path)
+            jinja_path = os.path.join(args.model, "chat_template.jinja")
+            if os.path.isfile(jinja_path):
+                with open(jinja_path, "r", encoding="utf-8") as f:
+                    tmpl_src = f.read()
+            else:
+                with open(os.path.join(args.model, "tokenizer_config.json"), "r", encoding="utf-8") as f:
+                    tmpl_src = json.load(f)["chat_template"]
+            default_name = os.path.basename(os.path.abspath(args.model))
+        else:
+            g = sqref.Gguf(args.model)
+            arch = g.meta.get("general.architecture", "")
+            self.is_inkling = (arch == "inkling2_loop")
+            self.is_qwen4 = (arch == "qwen4exp")
+            self.eos = INKLING_EOS if self.is_inkling else QWEN_EOS
+            self.tok = _load_tokenizer(g, args.model)
+            if "resources.text.chat_template.jinja" in g.table:
+                tmpl_src = bytes(g.raw("resources.text.chat_template.jinja")).decode()
+            else:
+                tmpl_src = g.meta["tokenizer.chat_template"]
+            default_name = "inkling-2-mini" if self.is_inkling else ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-a3b-sq4")
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+        def raise_exception(msg):
+            raise ValueError(msg)
+
+        def _tojson(v, indent=None, sort_keys=False, separators=None):
+            return json.dumps(v, ensure_ascii=False, indent=indent, sort_keys=sort_keys, separators=separators)
+
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+        env.globals["raise_exception"] = raise_exception
+        env.filters["tojson"] = _tojson
+        tmpl_src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tmpl_src)
+        self.template = env.from_string(tmpl_src)
+        self.name = args.name or default_name
+        self.reasoning_budget = getattr(args, "reasoning_budget", -1)
+        if self.reasoning_budget >= 0 and not self.is_qwen4:
+            raise ValueError("--reasoning-budget requires a Qwen4 model")
+        self.default_thinking = False if args.no_thinking else None
+        self.preserve_thinking = not args.no_preserve_thinking
+        spec_k = (7 if args.draft else 3) if args.spec_k is None else args.spec_k
+        mtp_vocab = (0 if args.draft else 65536) if args.mtp_vocab is None else args.mtp_vocab
+        mmproj = (args.mmproj or "").strip()
+        if mmproj.lower() in ("none", "off", "false"):
+            mmproj = ""
+        elif not mmproj and self.is_qwen4:
+            mmproj = find_mmproj_file(args.model)
+        self.allow_local_images = args.host in ("127.0.0.1", "localhost", "::1")
+        self.image_max_pixels = max(DEFAULT_IMAGE_MIN_PIXELS, int(args.image_max_tokens) * 1024)
+        self._img_cache = {}
+        self._img_lock = threading.Lock()
+        self._tok_count_cache = {}
+        self._tok_count_lock = threading.Lock()
+        self.compaction_config = CompactionConfig(
+            mode=getattr(args, "compaction", "off"),
+            start_tokens=getattr(args, "compact_start_tokens", DEFAULT_START_TOKENS),
+            target_tokens=getattr(args, "compact_target_tokens", DEFAULT_TARGET_TOKENS),
+            protect_tokens=getattr(args, "compact_protect_tokens", DEFAULT_PROTECT_TOKENS),
+            min_savings=getattr(args, "compact_min_savings", DEFAULT_MIN_SAVINGS),
+            min_tool_tokens=getattr(args, "compact_min_tool_tokens", DEFAULT_MIN_TOOL_TOKENS),
+            mask_reasoning=bool(getattr(args, "compact_mask_reasoning", False)),
+            report_effective_usage=bool(getattr(args, "report_effective_usage", False)),
+            bg_chunk=max(64, int(getattr(args, "compact_bg_chunk", DEFAULT_BG_CHUNK))),
+            bg_start_tokens=max(0, int(getattr(args, "compact_bg_start_tokens", 0))),
+            min_free_mib=max(0, int(getattr(args, "compact_min_free_mib", DEFAULT_MIN_FREE_MIB))),
+        )
+        self.compactor = CompactionManager(self.compaction_config, text_tok_fn=self._count_text_tokens)
+        self._compaction_lock = threading.Lock()
+        self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
+                             draft=args.draft, engram=args.engram, mmproj=mmproj,
+                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos,
+                             session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
+                             stall_timeout=args.worker_stall_timeout,
+                             preempt=getattr(args, "preempt", False),
+                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+        self._bg_state_lock = threading.Lock()
+        self._bg_event = threading.Event()
+        self._bg_stop = False
+        self._latest_convos: "OrderedDict[str, dict]" = OrderedDict()
+        self._convo_rev = 0
+        self._bg_candidate = None
+        self._bg_promoted_info = None
+        self._bg_thread = None
+        if self.compaction_config.background_enabled():
+            self._bg_thread = threading.Thread(target=self._bg_compaction_thread, daemon=True)
+            self._bg_thread.start()
+        if g is not None:
+            del g
+
+    def template_kwargs(self, body, ephemeral=False):
+        def as_bool(v, name):
+            if not isinstance(v, bool):
+                raise ValueError(f"{name} must be a boolean")
+            return v
+
+        raw_kwargs = body.get("chat_template_kwargs")
+        if raw_kwargs is not None and not isinstance(raw_kwargs, dict):
+            raise ValueError("chat_template_kwargs must be an object")
+        kwargs = dict(raw_kwargs) if raw_kwargs else {}
+        effort = kwargs.pop("reasoning_effort", None)
+        if effort is None:
+            effort = body.get("reasoning_effort")
+        if effort is None and isinstance(body.get("reasoning"), dict):
+            effort = body["reasoning"].get("effort")
+
+        if self.is_inkling:
+            preserve = kwargs.get("preserve_thinking")
+            if preserve is None:
+                preserve = as_bool(body["preserve_thinking"], "preserve_thinking") if body.get("preserve_thinking") is not None else self.preserve_thinking
+            else:
+                preserve = as_bool(preserve, "preserve_thinking")
+            re_eff = None
+            if kwargs.get("reasoning_effort") is not None:
+                re_eff = kwargs["reasoning_effort"]
+            elif effort is not None:
+                re_eff = effort
+            elif kwargs.get("enable_thinking") is not None:
+                re_eff = 0.9 if as_bool(kwargs["enable_thinking"], "enable_thinking") else 0.0
+            elif body.get("enable_thinking") is not None:
+                re_eff = 0.9 if as_bool(body["enable_thinking"], "enable_thinking") else 0.0
+            elif ephemeral or self.default_thinking is False:
+                re_eff = 0.0
+            if isinstance(re_eff, str):
+                norm = re_eff.strip().lower()
+                if norm in ("off", "disabled", "false"):
+                    re_eff = 0.0
+                elif norm in ("on", "true"):
+                    re_eff = 0.9
+                elif norm in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+                    re_eff = norm
+                else:
+                    try:
+                        re_eff = float(norm)
+                    except ValueError as exc:
+                        raise ValueError(f"unsupported reasoning_effort: {re_eff!r}") from exc
+            elif isinstance(re_eff, bool):
+                re_eff = 0.9 if re_eff else 0.0
+            elif isinstance(re_eff, (int, float)):
+                re_eff = float(re_eff)
+            elif re_eff is not None:
+                raise ValueError(f"unsupported reasoning_effort: {re_eff!r}")
+            keep = {"preserve_thinking": preserve}
+            if re_eff is not None:
+                keep["reasoning_effort"] = re_eff
+            return keep
+
+        if self.is_qwen4:
+            if kwargs.get("preserve_thinking") is None:
+                kwargs.pop("preserve_thinking", None)
+                if body.get("preserve_thinking") is not None:
+                    kwargs["preserve_thinking"] = as_bool(body["preserve_thinking"], "preserve_thinking")
+                elif self.preserve_thinking:
+                    kwargs["preserve_thinking"] = True
+            else:
+                kwargs["preserve_thinking"] = as_bool(kwargs["preserve_thinking"], "preserve_thinking")
+            if effort is not None:
+                if not isinstance(effort, str):
+                    raise ValueError("reasoning_effort must be a string")
+                norm = effort.strip().lower()
+                q4_map = {"none": "off", "off": "off", "disabled": "off", "false": "off",
+                          "minimal": "low", "low": "low", "medium": "high", "high": "high",
+                          "on": "high", "true": "high", "xhigh": "xhigh", "max": "xhigh"}
+                if norm not in q4_map:
+                    raise ValueError(f"unsupported reasoning_effort: {effort!r}")
+                kwargs["reasoning_effort"] = q4_map[norm]
+            elif kwargs.get("enable_thinking") is None:
+                kwargs.pop("enable_thinking", None)
+                if body.get("enable_thinking") is not None:
+                    kwargs["enable_thinking"] = as_bool(body["enable_thinking"], "enable_thinking")
+                elif ephemeral:
+                    kwargs["reasoning_effort"] = "off"
+                elif self.default_thinking is not None:
+                    kwargs["enable_thinking"] = self.default_thinking
+            else:
+                kwargs["enable_thinking"] = as_bool(kwargs["enable_thinking"], "enable_thinking")
+            return kwargs
+
+        if kwargs.get("preserve_thinking") is None:
+            kwargs.pop("preserve_thinking", None)
+            if body.get("preserve_thinking") is not None:
+                kwargs["preserve_thinking"] = as_bool(body["preserve_thinking"], "preserve_thinking")
+            elif self.preserve_thinking:
+                kwargs["preserve_thinking"] = True
+        else:
+            kwargs["preserve_thinking"] = as_bool(kwargs["preserve_thinking"], "preserve_thinking")
+
+        if kwargs.get("enable_thinking") is None:
+            kwargs.pop("enable_thinking", None)
+            if body.get("enable_thinking") is not None:
+                kwargs["enable_thinking"] = as_bool(body["enable_thinking"], "enable_thinking")
+            elif effort is not None:
+                if not isinstance(effort, str):
+                    raise ValueError("reasoning_effort must be a string")
+                norm = effort.strip().lower()
+                if norm in ("none", "off", "disabled", "false"):
+                    kwargs["enable_thinking"] = False
+                elif norm in ("minimal", "low", "medium", "high", "xhigh", "max", "on", "true"):
+                    kwargs["enable_thinking"] = True
+                else:
+                    raise ValueError(f"unsupported reasoning_effort: {effort!r}")
+            elif ephemeral:
+                kwargs["enable_thinking"] = False
+            elif self.default_thinking is not None:
+                kwargs["enable_thinking"] = self.default_thinking
+        else:
+            kwargs["enable_thinking"] = as_bool(kwargs["enable_thinking"], "enable_thinking")
+        return kwargs
+
+    def _prep_image(self, url):
+        raw = fetch_image_bytes(url, allow_local=self.allow_local_images)
+        key = hashlib.sha256(raw).hexdigest()[:24] + f":{self.image_max_pixels}"
+        with self._img_lock:
+            hit = self._img_cache.get(key)
+            if hit is not None:
+                return hit
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(raw)) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            w_bar, h_bar = smart_resize_image(im.width, im.height, factor=32,
+                                              min_pixels=DEFAULT_IMAGE_MIN_PIXELS,
+                                              max_pixels=self.image_max_pixels)
+            if (w_bar, h_bar) != (im.width, im.height):
+                im = im.resize((w_bar, h_bar), Image.Resampling.BICUBIC)
+            rgb_bytes = im.tobytes()
+        nx, ny = w_bar // 32, h_bar // 32
+        img_hash = hashlib.sha256(rgb_bytes).hexdigest()[:16] + f":{nx}x{ny}"
+        rec = {
+            "width": w_bar,
+            "height": h_bar,
+            "nx": nx,
+            "ny": ny,
+            "n_vis": nx * ny,
+            "hash": img_hash,
+            "rgb_b64": base64.b64encode(rgb_bytes).decode("ascii"),
+        }
+        with self._img_lock:
+            if len(self._img_cache) >= 32:
+                self._img_cache.pop(next(iter(self._img_cache)))
+            self._img_cache[key] = rec
+        return rec
+
+    def _substitute_images(self, msgs):
+        """Replace image parts with unique sentinels so Jinja preserves order cleanly."""
+        uid = uuid.uuid4().hex[:12]
+        sentinels = {}
+        out = []
+        idx = 0
+        for m in msgs:
+            c = m.get("content")
+            if isinstance(c, list):
+                new_parts = []
+                changed = False
+                for part in c:
+                    if isinstance(part, dict) and part.get("type") in ("image", "image_url"):
+                        if not self.is_qwen4 or not self.engine.vision:
+                            raise ValueError("image inputs require a Qwen4 model loaded with --mmproj")
+                        url = _extract_image_url(part)
+                        info = self._prep_image(url)
+                        tag = f"__SHIFTER_IMG_{uid}_{idx}__"
+                        idx += 1
+                        sentinels[tag] = info
+                        new_parts.append({"type": "text", "text": f"<|vision_start|>{tag}<|vision_end|>"})
+                        changed = True
+                    else:
+                        new_parts.append(part)
+                if changed:
+                    m2 = dict(m)
+                    m2["content"] = new_parts
+                    out.append(m2)
+                    continue
+            out.append(m)
+        return out, sentinels
+
+    def _encode_with_sentinels(self, text, sentinels):
+        if not sentinels:
+            return self.tok.encode(text, add_special_tokens=False).ids, []
+        pat = re.compile("|".join(re.escape(k) for k in sentinels))
+        keys = []
+        spans = []
+        pos = 0
+        for m in pat.finditer(text):
+            if m.start() > pos:
+                keys.extend(self.tok.encode(text[pos:m.start()], add_special_tokens=False).ids)
+            info = sentinels[m.group(0)]
+            spans.append({"offset": len(keys), **info})
+            keys.extend([(QWEN4_IMAGE_TOKEN_ID, info["hash"])] * info["n_vis"])
+            pos = m.end()
+        if pos < len(text):
+            keys.extend(self.tok.encode(text[pos:], add_special_tokens=False).ids)
+        return keys, spans
+
+    def _count_text_tokens(self, text):
+        if not text:
+            return 0
+        key = hashlib.sha256(text.encode("utf-8", errors="replace")).digest()
+        with self._tok_count_lock:
+            hit = self._tok_count_cache.get(key)
+            if hit is not None:
+                return hit
+        count = len(self.tok.encode(text, add_special_tokens=False).ids)
+        with self._tok_count_lock:
+            if len(self._tok_count_cache) >= 8192:
+                self._tok_count_cache.pop(next(iter(self._tok_count_cache)))
+            self._tok_count_cache[key] = count
+        return count
+
+    def _compute_masked_token_delta(self, orig_msgs, eff_msgs):
+        """Exact token difference across messages whose text content changed."""
+        delta = 0
+        for om, em in zip(orig_msgs, eff_msgs):
+            if om is em:
+                continue
+            oc = om.get("content")
+            ec = em.get("content")
+            if oc != ec and isinstance(oc, str) and isinstance(ec, str):
+                delta += self._count_text_tokens("\n" + oc + "\n") - self._count_text_tokens("\n" + ec + "\n")
+            for rk in ("reasoning_content", "reasoning"):
+                orv = om.get(rk)
+                erv = em.get(rk)
+                if orv != erv and isinstance(orv, str) and isinstance(erv, str):
+                    delta += self._count_text_tokens(orv) - self._count_text_tokens(erv)
+        return max(0, delta)
+
+    def _render_and_encode(self, msgs, tools, tkw, add_generation_prompt=True):
+        msgs_sub, sentinels = self._substitute_images(msgs)
+        prompt = self.template.render(
+            messages=msgs_sub, tools=tools, add_generation_prompt=add_generation_prompt, **tkw
+        )
+        if add_generation_prompt and self.is_inkling and not tools and tkw.get("reasoning_effort") in (0.0, "none"):
+            prompt += "<|message_model|><|content_text|>"
+        keys, spans = self._encode_with_sentinels(prompt, sentinels)
+        return prompt, keys, spans, msgs_sub, sentinels
+
+    def chat_reasoning_budget(self, body, ephemeral):
+        cap = body.get("reasoning_budget_tokens", -1 if ephemeral else self.reasoning_budget)
+        if type(cap) is not int or cap < -1:
+            raise ValueError("reasoning_budget_tokens must be an integer >= -1")
+        if cap >= 0 and (ephemeral or not self.is_qwen4):
+            raise ValueError("reasoning_budget_tokens requires a non-ephemeral Qwen4 chat request")
+        return cap
+
+    def reasoning_close_token(self, prompt, ids, tkw):
+        thinking_off = tkw.get("enable_thinking") is False or tkw.get("reasoning_effort") == "off"
+        if thinking_off:
+            if prompt.endswith(("<think>", "<think>\n")):
+                raise ValueError("Qwen4 template opens a thinking block with thinking disabled")
+            return None
+        opener = "<|im_start|>assistant\n<think>"
+        if not prompt.endswith((opener, opener + "\n")):
+            raise ValueError("reasoning_budget_tokens requires a Qwen4 assistant thinking prefix")
+        encode = lambda text: self.tok.encode(text, add_special_tokens=False).ids
+        open_ids, close_ids = encode("<think>"), encode("</think>")
+        if (len(open_ids) != 1 or len(close_ids) != 1 or open_ids == close_ids
+                or not all(0 <= tok < self.engine.vocab for tok in open_ids + close_ids)
+                or close_ids[0] in self.eos
+                or self.tok.decode(open_ids, skip_special_tokens=False) != "<think>"
+                or self.tok.decode(close_ids, skip_special_tokens=False) != "</think>"):
+            raise ValueError("reasoning_budget_tokens requires single-token Qwen4 thinking markers")
+        tail = open_ids + (encode("\n") if prompt.endswith("\n") else [])
+        if ids[-len(tail):] != tail:
+            raise ValueError("Qwen4 assistant thinking prefix does not end in the expected tokens")
+        return close_ids[0]
+
+    def prepare_chat(self, body, ephemeral=False, *, tkw=None):
+        if tkw is None:
+            tkw = self.template_kwargs(body, ephemeral=ephemeral)
+        preserve = tkw.pop("preserve_thinking", True) if self.is_inkling else True
+        msgs = normalize_messages(body["messages"])
+        if self.is_inkling and not preserve:
+            msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} if m.get("role") == "assistant" else m
+                    for m in msgs]
+        comp_res = None
+        tok_delta = 0
+        if not ephemeral and self.compaction_config.enabled():
+            with self._compaction_lock:
+                comp_res = self.compactor.apply(msgs, tools=body.get("tools"))
+            if comp_res.applied:
+                tok_delta = self._compute_masked_token_delta(msgs, comp_res.messages)
+                msgs = comp_res.messages
+            if comp_res.rebuilt and self.compaction_config.background_enabled():
+                with self._bg_state_lock:
+                    cand = self._bg_candidate
+                    if cand is not None and comp_res.session_key and cand["session_key"] == comp_res.session_key:
+                        self._bg_candidate = None
+                    pinfo = self._bg_promoted_info
+                    if pinfo is not None and comp_res.session_key and pinfo["session_key"] == comp_res.session_key:
+                        self._bg_promoted_info = None
+        prompt, keys, spans, msgs_sub, sentinels = self._render_and_encode(
+            msgs, body.get("tools"), tkw, add_generation_prompt=True
+        )
+        return prompt, keys, spans, (msgs_sub, sentinels, comp_res, tok_delta)
+
+    def notify_turn_finished(self, orig_messages, assistant_msg, tools, tkw):
+        """Record the latest authoritative state of this conversation's session."""
+        if not self.compaction_config.background_enabled():
+            return
+        full_msgs = normalize_messages(list(orig_messages) + [assistant_msg])
+        key = self.compactor.session_key_for(full_msgs, tools)
+        if key is None:
+            return
+        with self._bg_state_lock:
+            self._convo_rev += 1
+            rec = self._latest_convos.get(key)
+            if rec is None:
+                rec = {"messages": [], "tools": None, "tkw": {}, "revision": 0}
+                self._latest_convos[key] = rec
+            rec["messages"] = full_msgs
+            rec["tools"] = tools
+            rec["tkw"] = dict(tkw)
+            rec["revision"] = self._convo_rev
+            self._latest_convos.move_to_end(key)
+            while len(self._latest_convos) > BG_MAX_SESSIONS:
+                self._latest_convos.popitem(last=False)
+        self._bg_event.set()
+
+    def _abandon_bg_candidate(self, e):
+        if e.p is None:  # nothing to clean up on a dead worker
+            return
+        if e.live_owner == "candidate":
+            e.ensure_active_live()
+        e.call(op="free_snapshot", slot=CAND_SLOT)
+        e.call(op="free_snapshot", slot=FG_SAVE_SLOT)
+        e.fg_saved_tokens = None
+
+    def _drop_stale_bg_candidate(self, reason):
+        """Drop candidate and promotion metadata without touching a failed worker."""
+        with self._bg_state_lock:
+            self._bg_candidate = None
+            self._bg_promoted_info = None
+        sys.stderr.write(f"bg_compact: dropped candidate ({reason})\n")
+
+    def _bg_compaction_loop(self):
+        """Opportunistic, resumable background candidate prefill loop (Phase 3)."""
+        e = self.engine
+        bg_chunk = self.compaction_config.bg_chunk
+        while not self._bg_stop:
+            self._bg_event.wait(timeout=1.0)
+            self._bg_event.clear()
+            while not self._bg_stop:
+                # Never respawn from here: recovery belongs to the next request.
+                if e.p is None:
+                    break
+                if e.fg_waiting > 0:
+                    break
+                avail_mib = _mem_available_mib()
+                if avail_mib is not None and avail_mib < self.compaction_config.min_free_mib:
+                    with self._bg_state_lock:
+                        had_cand = self._bg_candidate is not None
+                        self._bg_candidate = None
+                    if had_cand:
+                        with e.lock:
+                            self._abandon_bg_candidate(e)
+                        sys.stderr.write(f"bg_compact: paused due to low MemAvailable ({avail_mib:.0f} MiB)\n")
+                    break
+
+                with self._bg_state_lock:
+                    convos = dict(self._latest_convos)
+                    cand = self._bg_candidate
+                if not convos:
+                    break
+
+                # Resume/update the active candidate for its own session, or pick
+                # the most recently updated session that still warrants one.
+                need_abandon = False
+                latest = None
+                plan = None
+                if cand is not None:
+                    latest = convos.get(cand["session_key"])
+                    if latest is None:
+                        need_abandon = True
+                else:
+                    for key in reversed(list(convos)):
+                        rec = convos[key]
+                        with self._compaction_lock:
+                            plan = self.compactor.plan_candidate(
+                                rec["messages"], tools=rec["tools"], allow_last_turn=True
+                            )
+                        if plan is not None:
+                            latest = rec
+                            break
+
+                if cand is None and latest is None:
+                    break
+                if need_abandon:
+                    pass
+                elif cand is None:
+                    _, keys, spans, _, _ = self._render_and_encode(
+                        plan.compacted_messages, latest["tools"], latest["tkw"], add_generation_prompt=False
+                    )
+                    if len(keys) >= e.capacity:
+                        break
+                    cand = {
+                        "session_key": plan.session_key,
+                        "target_turn_hashes": plan.target_turn_hashes,
+                        "pos": 0,
+                        "tokens": keys,
+                        "images": spans,
+                        "revision": latest["revision"],
+                        "bg_tokens_fed": 0,
+                        "generation": e.generation,
+                    }
+                    with self._bg_state_lock:
+                        self._bg_candidate = cand
+                    sys.stderr.write(
+                        f"bg_compact: planned candidate@{len(keys)} "
+                        f"(orig~={plan.original_est_tokens}, turns={plan.target_k})\n"
+                    )
+                elif cand["revision"] != latest["revision"]:
+                    with self._compaction_lock:
+                        eff_msgs = self.compactor.render_for_candidate(
+                            latest["messages"], cand["target_turn_hashes"], tools=latest["tools"]
+                        )
+                    if eff_msgs is None:
+                        need_abandon = True
+                    else:
+                        _, keys, spans, _, _ = self._render_and_encode(
+                            eff_msgs, latest["tools"], latest["tkw"], add_generation_prompt=False
+                        )
+                        if len(keys) >= e.capacity:
+                            need_abandon = True
+                        else:
+                            old_pos = cand["pos"]
+                            if old_pos > len(keys) or keys[:old_pos] != cand["tokens"][:old_pos]:
+                                cand["pos"] = 0
+                            cand["tokens"] = keys
+                            cand["images"] = spans
+                            cand["revision"] = latest["revision"]
+                            sys.stderr.write(
+                                f"bg_compact: catchup candidate@{len(keys)} (pos={cand['pos']})\n"
+                            )
+
+                if need_abandon:
+                    with self._bg_state_lock:
+                        self._bg_candidate = None
+                    with e.lock:
+                        self._abandon_bg_candidate(e)
+                    sys.stderr.write("bg_compact: abandoned diverged candidate\n")
+                    continue
+
+                # Run preemptible prefill slices under Engine.lock while idle.
+                if e.fg_waiting > 0:
+                    break
+                promoted = False
+                with e.lock:
+                    if e.fg_waiting > 0:
+                        break
+                    if e.p is None:  # retired while we waited for the lock
+                        break
+                    if cand["generation"] != e.generation:
+                        # The worker that prefilled this candidate is gone.
+                        self._drop_stale_bg_candidate("worker generation changed")
+                        continue
+                    if e.live_owner == "active" and e.fg_saved_tokens != e.tokens and len(e.tokens) > 0:
+                        e.call(op="snapshot", slot=FG_SAVE_SLOT, kv=True)
+                        e.fg_saved_tokens = list(e.tokens)
+
+                    toks = cand["tokens"]
+                    imgs = cand["images"]
+                    if e.live_owner != "candidate":
+                        if cand["pos"] > 0:
+                            res = e.call(op="restore", slot=CAND_SLOT)
+                            if not res.get("ok"):
+                                cand["pos"] = 0
+                        if cand["pos"] == 0:
+                            best_len, best_slot = 0, None
+                            for slot, rec in e.pinned.items():
+                                ptoks = rec["tokens"]
+                                n = len(ptoks)
+                                if n < len(toks) and n > best_len and toks[:n] == ptoks:
+                                    best_len, best_slot = n, slot
+                            if best_slot is not None:
+                                e.call(op="restore", slot=best_slot)
+                                cand["pos"] = best_len
+                            else:
+                                e.call(op="reset")
+                                cand["pos"] = 0
+                        e.live_owner = "candidate"
+
+                    while not self._bg_stop and cand["pos"] < len(toks):
+                        if e.fg_waiting > 0:
+                            break
+                        with self._bg_state_lock:
+                            rec = self._latest_convos.get(cand["session_key"])
+                            if rec is None or rec["revision"] != cand["revision"]:
+                                break
+                        avail_now = _mem_available_mib()
+                        if avail_now is not None and avail_now < self.compaction_config.min_free_mib:
+                            break
+                        start = cand["pos"]
+                        end = min(len(toks), start + bg_chunk)
+                        for im in imgs or ():
+                            s0 = im["offset"]
+                            s1 = s0 + im["n_vis"]
+                            if s0 < end < s1:
+                                end = s1
+                        e._feed_slice(toks, start, end, images=imgs)
+                        cand["bg_tokens_fed"] += end - start
+                        cand["pos"] = end
+
+                    with self._bg_state_lock:
+                        rec = self._latest_convos.get(cand["session_key"])
+                        cur_rev = rec["revision"] if rec is not None else None
+                        fg_wait = e.fg_waiting
+
+                    if cand["pos"] == len(toks) and cur_rev == cand["revision"] and fg_wait == 0:
+                        e.tokens = list(toks)
+                        e.live_owner = "active"
+                        e.active = {}
+                        e.fg_saved_tokens = None
+                        e.call(op="free_snapshot", slot=CAND_SLOT)
+                        e.call(op="free_snapshot", slot=FG_SAVE_SLOT)
+                        with self._compaction_lock:
+                            self.compactor.promote_candidate(cand["session_key"], cand["target_turn_hashes"])
+                        with self._bg_state_lock:
+                            self._bg_promoted_info = {
+                                "session_key": cand["session_key"],
+                                "bg_tokens": cand["bg_tokens_fed"],
+                            }
+                            self._bg_candidate = None
+                        promoted = True
+                        sys.stderr.write(
+                            f"bg_compact: promoted candidate@{len(toks)} "
+                            f"(turns={len(cand['target_turn_hashes'])}, bg_fed={cand['bg_tokens_fed']})\n"
+                        )
+                    else:
+                        e.call(op="snapshot", slot=CAND_SLOT, kv=True)
+                        sys.stderr.write(
+                            f"bg_compact: paused candidate@{cand['pos']}/{len(toks)} "
+                            f"(fg_wait={fg_wait}, rev={cur_rev}/{cand['revision']})\n"
+                        )
+
+                if promoted:
+                    break
+                time.sleep(0.01)
+
+    def _bg_compaction_thread(self):
+        """Restart the background loop after a worker fault; drops stale state."""
+        while not self._bg_stop:
+            try:
+                self._bg_compaction_loop()
+                return
+            except (WorkerFailure, WorkerInputError) as exc:
+                self._drop_stale_bg_candidate(f"worker failure: {exc}")
+
+    def render(self, body, ephemeral=False):
+        prompt, _, _, _ = self.prepare_chat(body, ephemeral=ephemeral)
+        return prompt
+
+    def sampling(self, body):
+        def num(key, default, cast=float):
+            v = body.get(key)
+            return default if v is None else cast(v)
+
+        top_k = num("top_k", 20, int)
+        if top_k < 0:
+            raise ValueError("top_k must be >= 0")
+        rep = num("repetition_penalty", 1.0)
+        if not (rep > 0.0):
+            raise ValueError("repetition_penalty must be > 0")
+        s = {
+            "temperature": num("temperature", 0.6),
+            "top_p": num("top_p", 0.95),
+            "top_k": top_k,
+            "min_p": num("min_p", 0.0),
+            "presence_penalty": num("presence_penalty", 0.0),
+            "repetition_penalty": rep,
+        }
+        if body.get("seed") is not None:
+            s["seed"] = int(body["seed"])
+        return s
+
+    def compute_splits(self, body, ids, prep_ctx=None):
+        """Return (split, sys_split, query_split) token boundaries for prefix caching."""
+        if prep_ctx is not None:
+            msgs, sentinels = prep_ctx[0], prep_ctx[1]
+        else:
+            msgs = normalize_messages(body["messages"])
+            sentinels = {}
+        tools = body.get("tools")
+        kwargs = self.template_kwargs(body)
+        preserve = kwargs.pop("preserve_thinking", True) if self.is_inkling else True
+        if self.is_inkling and not preserve:
+            msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} if m.get("role") == "assistant" else m
+                    for m in msgs]
+
+        split = None
+        try:
+            base = self.template.render(messages=msgs, tools=tools, add_generation_prompt=False, **kwargs)
+            b, _ = self._encode_with_sentinels(base, sentinels)
+            if len(b) < len(ids) and ids[:len(b)] == b:
+                split = len(b)
+            elif self.is_inkling and len(b) == len(ids):
+                split = len(b)
+        except Exception:
+            pass
+
+        sys_split = None
+        try:
+            first_non_sys = 0
+            while first_non_sys < len(msgs) and msgs[first_non_sys].get("role") in ("system", "developer"):
+                first_non_sys += 1
+            if first_non_sys > 0 or tools:
+                sentinel = "__SHIFTER_SYS_SPLIT__"
+                probe = self.template.render(
+                    messages=msgs[:first_non_sys] + [{"role": "user", "content": sentinel}],
+                    tools=tools, add_generation_prompt=False, **kwargs,
+                )
+                marker = ("<|message_user|><|content_text|>" if self.is_inkling else "<|im_start|>user\n") + sentinel
+                idx = probe.rfind(marker)
+                if idx > 0:
+                    s, _ = self._encode_with_sentinels(probe[:idx], sentinels)
+                    if 0 < len(s) < len(ids) and ids[:len(s)] == s:
+                        sys_split = len(s)
+        except Exception:
+            pass
+
+        query_split = None
+        try:
+            last_q = -1
+            for i in range(len(msgs) - 1, -1, -1):
+                if msgs[i].get("role") == "user":
+                    c = msgs[i].get("content")
+                    if isinstance(c, str) and c.strip().startswith("<tool_response>") and c.strip().endswith("</tool_response>"):
+                        continue
+                    last_q = i
+                    break
+            if 0 <= last_q < len(msgs) - 1:
+                q_str = self.template.render(messages=msgs[:last_q + 1], tools=tools,
+                                             add_generation_prompt=False, **kwargs)
+                q, _ = self._encode_with_sentinels(q_str, sentinels)
+                if 0 < len(q) < len(ids) and ids[:len(q)] == q:
+                    query_split = len(q)
+        except Exception:
+            pass
+
+        preuser_split = None
+        try:
+            if len(msgs) > 1:
+                pre_str = self.template.render(messages=msgs[:-1], tools=tools,
+                                               add_generation_prompt=False, **kwargs)
+                p, _ = self._encode_with_sentinels(pre_str, sentinels)
+                if 0 < len(p) < len(ids) and ids[:len(p)] == p:
+                    preuser_split = len(p)
+        except Exception:
+            pass
+
+        return split, sys_split, query_split, preuser_split
+
+    def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
+            skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None,
+            reasoning_budget=None, serial=None, preuser_split=None):
+        """Yield (delta_text, finish) pieces; holds the engine lock throughout.
+
+        reasoning_budget is None or (remaining_tokens, close_token_id); while it is
+        active, consumed samples are charged and the close token is forced at zero."""
+        if skip_special_tokens is None:
+            skip_special_tokens = not (self.is_inkling or self.is_qwen4)
+        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
+        stops = body.get("stop") or []
+        if isinstance(stops, str):
+            stops = [stops]
+        e = self.engine
+        budget = None
+        close_text = "</think" + ">"
+        if reasoning_budget is not None and not ephemeral:
+            left, close_id = reasoning_budget
+            budget = {"active": True, "left": int(left)}
+
+            def force_token():
+                return close_id if budget["active"] and budget["left"] <= 0 else None
+        with e.lock:
+            t0 = time.time()
+            limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
+            if ephemeral:
+                fed = len(prompt_ids)
+                gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body),
+                                      allow_spec=not stops, progress_cb=on_progress, images=images)
+                t1 = None
+            else:
+                fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
+                                query_split=query_split, preuser_split=preuser_split,
+                                progress_cb=on_progress, images=images,
+                                preempted=(lambda: e.fg_serial != serial) if serial is not None else None)
+                t1 = time.time()
+                gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
+                                 reasoning_budget=force_token if budget is not None else None,
+                                 budget_active=(lambda: budget["active"]) if budget is not None else None,
+                                 budget_left=(lambda: budget["left"]) if budget is not None else None)
+            out, text, finish = [], "", "length"
+            # Incremental detokenization over a short window (prefix/read offsets).
+            pre, rd = 0, 0
+            clean = False  # False => the consumer vanished mid-decode (client gone)
+            try:
+                for item in gen:
+                    if serial is not None and e.fg_serial != serial:
+                        finish = None  # superseded by a newer request; handler stops quietly
+                        break
+                    tok, consumed = item if budget is not None else (item, True)
+                    if t1 is None:
+                        t1 = time.time()
+                    if tok in self.eos:
+                        finish = "stop"
+                        clean = True
+                        break
+                    if not consumed:
+                        break
+                    out.append(tok)
+                    canonical_close = budget is not None and budget["active"] and tok == close_id
+                    if budget is not None and budget["active"] and not canonical_close:
+                        budget["left"] -= 1
+                    prev = self.tok.decode(out[pre:rd], skip_special_tokens=skip_special_tokens)
+                    cur = self.tok.decode(out[pre:], skip_special_tokens=skip_special_tokens)
+                    delta = cur[len(prev):]
+                    if canonical_close:
+                        # Flush buffered bytes at the committed close before resuming answer decoding.
+                        if not cur.startswith(prev) or not delta.endswith(close_text):
+                            delta = self.tok.decode(out[rd:-1], skip_special_tokens=skip_special_tokens) + close_text
+                        pre = rd = len(out)
+                        budget["active"] = False
+                    else:
+                        if not delta or cur.endswith("\ufffd"):
+                            continue
+                        pre, rd = rd, len(out)
+                    full = text + delta
+                    cut = min((full.find(s, max(0, len(text) - len(s))) for s in stops if s in full), default=-1)
+                    if cut >= 0:
+                        yield full[len(text):cut], None
+                        finish = "stop"
+                        clean = True
+                        break
+                    if budget is not None and budget["active"] and (
+                            close_text in full[max(0, len(text) - len(close_text) + 1):]):
+                        budget["active"] = False
+                    yield delta, None
+                    text = full
+                else:
+                    clean = True
+            finally:
+                gen.close()
+                if not clean and not ephemeral:
+                    # Rewind past the discarded partial answer so the live prefix
+                    # cache still matches the next request for this conversation.
+                    try:
+                        e.rollback_to_prompt()
+                    except Exception:
+                        pass  # engine already failed; nothing sane to roll back to
+            if t1 is None:
+                t1 = time.time()
+            decode_s = max(1e-6, time.time() - t1)
+            rounds, acc, dr = e.last_spec
+            spec_str = f", spec {len(out)/rounds:.2f}/rnd ({acc}/{dr})" if rounds and dr else ""
+            eff_prompt_tokens = len(prompt_ids)
+            comp_res, tok_delta = comp_ctx if comp_ctx is not None else (None, 0)
+            orig_prompt_tokens = eff_prompt_tokens + (tok_delta if comp_res and comp_res.applied else 0)
+            comp_meta = None
+            if comp_res is not None and self.compaction_config.enabled():
+                bg_toks = 0
+                if self.compaction_config.background_enabled():
+                    with self._bg_state_lock:
+                        pinfo = self._bg_promoted_info
+                        if pinfo is not None and (not comp_res.session_key or pinfo["session_key"] == comp_res.session_key):
+                            bg_toks = pinfo["bg_tokens"]
+                            self._bg_promoted_info = None
+                comp_meta = comp_res.to_metadata(
+                    original_prompt_tokens=orig_prompt_tokens,
+                    effective_prompt_tokens=eff_prompt_tokens,
+                    cached_tokens=e.last_cached_tokens,
+                    newly_prefilled_tokens=fed,
+                    background_compaction_tokens=bg_toks,
+                )
+            self.stats = {"prompt_tokens": eff_prompt_tokens,
+                          "original_prompt_tokens": orig_prompt_tokens,
+                          "effective_prompt_tokens": eff_prompt_tokens,
+                          "cached_tokens": e.last_cached_tokens,
+                          "prefilled": fed,
+                          "cache": e.last_cache,
+                          "completion_tokens": len(out), "prefill_s": t1 - t0,
+                          "decode_s": decode_s,
+                          "tok_s": len(out) / decode_s if len(out) else 0.0,
+                          "spec_str": spec_str,
+                          "compaction": comp_meta}
+            yield "", finish
