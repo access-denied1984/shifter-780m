@@ -2190,7 +2190,9 @@ class Model:
         active, consumed samples are charged and the close token is forced at zero."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
-        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
+        # Without a limit in the request the reply may run to the end of the context, as with the OpenAI API
+        # and llama-server: a fixed default cut long reasoning short, and agents then got no answer at all.
+        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.engine.capacity)
         stops = body.get("stop") or []
         if isinstance(stops, str):
             stops = [stops]

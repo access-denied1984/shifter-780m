@@ -50,6 +50,7 @@ Only one request runs at a time; ephemeral background utility prompts (such as t
 - **Multi-turn thinking preservation:** `preserve_thinking` (top-level or in `chat_template_kwargs`, defaults to `true`; disable globally with `--no-preserve-thinking`).
 - **Sampling parameters** (supported on `/v1/chat/completions` and `/v1/completions`, lossless with speculative decoding):
   - `temperature` (default `0.6`, `<= 0` for greedy), `top_p` (default `0.95`), `top_k` (default `20`), `min_p` (default `0.0`), `presence_penalty` (default `0.0`), `repetition_penalty` (default `1.0`, applied over generated tokens), and `seed`.
+- **Reply length:** `max_completion_tokens` or `max_tokens`; without either the reply may run to the end of the context (`--capacity`), as with the OpenAI API and llama-server, so long reasoning is not cut short.
 
 Recommended Qwen3.6-35B-A3B presets from Hugging Face:
 
