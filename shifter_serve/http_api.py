@@ -20,6 +20,7 @@ from shifter_serve.generation import Model, THINK_CLOSE_TAG
 from shifter_serve.metrics import Metrics
 from shifter_serve.output import InklingParser, parse_tool_calls
 from shifter_serve import responses as responses_api
+from shifter_serve.tool_grammar import forced_call
 
 
 def _think_close_index(held):
@@ -440,6 +441,8 @@ class Handler(BaseHTTPRequestHandler):
         cap = m.chat_reasoning_budget(body, ephemeral)
         tkw = m.template_kwargs(body, ephemeral=ephemeral) if cap >= 0 else None
         prompt, ids, images, prep_ctx = m.prepare_chat(body, ephemeral=ephemeral, tkw=tkw)
+        if forced_call(body.get("tool_choice"))[0]:
+            m.forced_tool_grammar(body, ids, prompt)   # raises when the call cannot be forced
         budget = None
         if cap >= 0:
             close_token = m.reasoning_close_token(prompt, ids, tkw)

@@ -44,6 +44,28 @@ def token_byte_table(tokenizer_json, vocab):
     return table, added_ids
 
 
+def forced_call(tool_choice):
+    """(whether `tool_choice` demands a call, the only function it may call or None for any).
+
+    A named function comes in the Chat Completions form or in the flat Responses one. Every value that
+    does not demand a call, known or not, is (False, None)."""
+    if tool_choice == "required":
+        return True, None
+    if not isinstance(tool_choice, dict) or tool_choice.get("type") != "function":
+        return False, None
+    fn = tool_choice["function"] if isinstance(tool_choice.get("function"), dict) else tool_choice
+    if not isinstance(fn.get("name"), str) or not fn["name"]:
+        raise ValueError("tool_choice of type function needs a function name")
+    return True, fn["name"]
+
+
+def tool_function(tool):
+    """The function an entry of `tools` declares, or None for another kind of tool."""
+    if not isinstance(tool, dict) or tool.get("type", "function") != "function":
+        return None
+    return tool["function"] if isinstance(tool.get("function"), dict) else tool
+
+
 def tool_grammar_tools(tools):
     """The grammar's tool list for a request's `tools`, or None when calls cannot be constrained
     (no function tools, too many parameters, or a name the Qwen XML form cannot carry).
@@ -52,9 +74,9 @@ def tool_grammar_tools(tools):
     without `properties`, any name (none with `additionalProperties: false`)."""
     out = []
     for t in tools or []:
-        if not isinstance(t, dict) or t.get("type", "function") != "function":
+        fn = tool_function(t)
+        if fn is None:
             continue
-        fn = t.get("function") if isinstance(t.get("function"), dict) else t
         name = fn.get("name")
         if not isinstance(name, str) or not name or any(c in name for c in ">\n"):
             return None

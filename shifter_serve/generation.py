@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from functools import partial
 
 from compaction import (
     CompactionConfig,
@@ -43,7 +44,7 @@ from .prompt import (
     normalize_messages,
     smart_resize_image,
 )
-from .tool_grammar import TOOL_XML_RE, token_byte_table, tool_grammar_tools
+from .tool_grammar import TOOL_XML_RE, forced_call, token_byte_table, tool_function, tool_grammar_tools
 
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
 QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
@@ -68,6 +69,7 @@ DEFAULT_MAX_TOKENS = 0
 
 class Model:
     tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
+    tool_call_end = None      # the token id of `</tool_call>`, if it is a single token
     # Per-run task identifier published as /slots id_task (llama.cpp's task id
     # analogue); run() increments it, so a class default keeps partial Model
     # instances (tests) working without an explicit __init__.
@@ -210,6 +212,7 @@ class Model:
         special = set(added) | {t for t in base.values() if t is not None}
         special |= {t for t in self.eos if 0 <= t < len(token_bytes)}
         self.engine.set_token_table(token_bytes, sorted(special))
+        self.tool_call_end = one("</tool_call>")
         return base
 
     def tool_grammar(self, body, prompt_ids):
@@ -224,6 +227,29 @@ class Model:
         marks = (base["think_open"], base["think_close"])
         last = next((t for t in reversed(prompt_ids) if t in marks), None)
         return dict(base, in_think=last is not None and last == base["think_open"], tools=tools)
+
+    def forced_tool_grammar(self, body, prompt_ids, prompt_text=None):
+        """tool_grammar() for a request whose tool_choice demands a call; a named function is its only tool.
+
+        A ValueError when the call cannot be forced: such a request never falls back to unconstrained decoding."""
+        _, name = forced_call(body.get("tool_choice"))
+        tools = [t for t in body.get("tools") or []
+                 if (fn := tool_function(t)) is not None and name in (None, fn.get("name"))]
+        if not tools:
+            raise ValueError("tool_choice demands a tool call, but tools has no function"
+                             + (f" named {name!r}" if name is not None else ""))
+        if self.tool_grammar_base is None or not self.engine.grammar_ok():
+            raise ValueError("tool_choice cannot force a tool call: the tool-call grammar is turned off, "
+                             "or the chat template, the tokenizer or the engine does not support it")
+        grammar = self.tool_grammar(dict(body, tools=tools), prompt_ids)
+        if grammar is None:
+            raise ValueError("tool_choice cannot force a tool call: a function has a name or parameters "
+                             "the tool-call form cannot carry")
+        thinking = grammar["in_think"] or (prompt_text or "").endswith((THINK_OPEN_TAG, THINK_OPEN_TAG + "\n"))
+        if self.tool_call_end is None or thinking and None in (grammar["think_open"], grammar["think_close"]):
+            raise ValueError("tool_choice cannot force a tool call: the tokenizer has no single token for "
+                             "the end of the thinking block or of the call")
+        return grammar
 
     def template_kwargs(self, body, ephemeral=False):
         def as_bool(v, name):
@@ -908,6 +934,7 @@ class Model:
         stops = body.get("stop") or []
         if isinstance(stops, str):
             stops = [stops]
+        call_forced = forced_call(body.get("tool_choice"))[0]
         e = self.engine
         budget = None
         close_text = THINK_CLOSE_TAG
@@ -953,11 +980,16 @@ class Model:
                     live["prefilled"] = fed
                     live["cached_tokens"] = max(0, len(prompt_ids) - fed)
                     t1 = time.time()
-                    gen = e.generate(limit, params, allow_spec=not stops,
-                                     reasoning_budget=force_token if budget is not None else None,
-                                     budget_active=(lambda: budget["active"]) if budget is not None else None,
-                                     budget_left=(lambda: budget["left"]) if budget is not None else None,
-                                     grammar=self.tool_grammar(body, prompt_ids))
+                    if call_forced:
+                        generate = partial(e.generate_call, call_end=self.tool_call_end)
+                        grammar = self.forced_tool_grammar(body, prompt_ids, prompt_text)
+                    else:
+                        generate, grammar = e.generate, self.tool_grammar(body, prompt_ids)
+                    gen = generate(limit, params, allow_spec=not stops,
+                                   reasoning_budget=force_token if budget is not None else None,
+                                   budget_active=(lambda: budget["active"]) if budget is not None else None,
+                                   budget_left=(lambda: budget["left"]) if budget is not None else None,
+                                   grammar=grammar)
             except BaseException:
                 self.live_stats = None
                 raise
@@ -971,7 +1003,7 @@ class Model:
                     if serial is not None and e.fg_serial != serial:
                         finish = None  # superseded by a newer request; handler stops quietly
                         break
-                    tok, consumed = item if budget is not None else (item, True)
+                    tok, consumed = item if budget is not None or call_forced else (item, True)
                     if t1 is None:
                         t1 = time.time()
                     if tok in self.eos:

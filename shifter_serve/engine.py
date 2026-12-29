@@ -1245,7 +1245,50 @@ class Engine:
         self.last_spec = (0, 0, 0)
         self.last_draft_rounds = 0
         self.call(op="begin", stop=list(self.eos), **sampling, **({"grammar": grammar} if grammar else {}))
-        emitted = rounds = accepted = drafted = 0
+        for tok, consumed in self._decode(max_tokens, allow_spec, reasoning_budget, budget_active, budget_left):
+            yield (tok, consumed) if reasoning_budget is not None else tok
+
+    def generate_call(self, max_tokens, sampling, grammar, call_end, allow_spec=True, reasoning_budget=None,
+                      budget_active=None, budget_left=None):
+        """Yield (token id, consumed) of a reply that ends with one tool call; the arguments are generate()'s.
+
+        An open thinking block is decoded freely, with its close as one more stop token: the worker returns
+        a stop token uncommitted and with nothing pending, so speculative rounds stay on and tokens can be
+        forced right after it. The block's close (also when the model stopped inside the block) and
+        `<tool_call>` are then forced, and the grammar completes the call up to call_end (`</tool_call>`)."""
+        self.last_spec = (0, 0, 0)
+        self.last_draft_rounds = 0
+        left, forced = max_tokens, [grammar["trigger"]]
+        if grammar["in_think"]:
+            close = grammar["think_close"]
+            self.call(op="begin", stop=[*self.eos, close], **sampling)
+            for tok, consumed in self._decode(left, allow_spec, reasoning_budget, budget_active, budget_left):
+                if tok == close or tok in self.eos:
+                    break
+                left -= 1
+                yield tok, consumed
+            else:
+                return   # cut inside the block
+            forced.insert(0, close)
+            # The same seed again would repeat the random numbers already used for the block.
+            sampling = {k: v for k, v in sampling.items() if k != "seed"}
+        self.call(op="begin", stop=[*self.eos, call_end], **sampling, grammar=grammar)
+        for tok in forced[:left]:
+            self.call(op="next", force_token=tok)
+            self.tokens.append(tok)
+            left -= 1
+            yield tok, True
+        for tok, consumed in self._decode(left, allow_spec):
+            if tok == call_end:
+                yield tok, True   # part of the reply's text, although the KV ends before it
+                yield self.eos[0], False
+                return
+            yield tok, consumed
+
+    def _decode(self, max_tokens, allow_spec, reasoning_budget=None, budget_active=None, budget_left=None):
+        """Yield (token id, consumed) after a `begin`, as generate() describes; adds to last_spec."""
+        emitted = 0
+        rounds, accepted, drafted = self.last_spec
         use_spec = self.spec_k > 0 and allow_spec
 
         def spec_round(cap):
@@ -1287,7 +1330,7 @@ class Engine:
             while emitted < max_tokens:
                 for tok, c in spec_round(max_tokens - emitted):
                     emitted += 1
-                    yield (tok, c) if reasoning_budget is not None else tok
+                    yield tok, c
                     if not c:
                         return
         else:
@@ -1296,7 +1339,6 @@ class Engine:
                 if msg["consumed"]:
                     self.tokens.append(msg["tok"])
                 emitted += 1
-                item = (msg["tok"], msg["consumed"]) if reasoning_budget is not None else msg["tok"]
-                yield item
+                yield msg["tok"], msg["consumed"]
                 if not msg["consumed"]:
                     return

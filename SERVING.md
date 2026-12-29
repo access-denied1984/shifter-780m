@@ -109,6 +109,17 @@ is untouched. Once `<tool_call>` is sampled, only the canonical form is allowed:
 The mask applies to drafted and verified tokens too, so speculative decoding stays lossless with respect to the
 constrained distribution. `tool_choice: "none"` turns it off for a request, `--no-tool-grammar` for the server.
 
+`tool_choice: "required"`, or a named function (`{"type": "function", "function": {"name": "read_file"}}`, or the
+Responses API's flat `{"type": "function", "name": "read_file"}`), makes the reply end with one complete call, to any
+of the `tools` or to the named one. Thinking, if it is on, comes first and is not constrained; the call is then opened
+by force. Only `max_tokens`, the end of the context or a client `stop` string can cut it. The reply stops at the
+`</tool_call>` token, so there are no parallel calls; a model that spelled that tag in ordinary tokens could write on
+after its call (not seen in the 360 replies below). Nothing guarantees that the arguments make sense. The presence and
+repetition penalties start over after the thinking block. When a call cannot be forced the request gets HTTP 400 with
+the reason, never an unconstrained reply: no function in `tools`, an unknown or missing function name, a function the
+form cannot carry, or no tool-call grammar (`--no-tool-grammar`, or an unsupported template, tokenizer or engine).
+`allowed_tools` is not supported and acts as `"auto"`, as does any other unknown value.
+
 Measured on Qwen4-35B-A3B EXL3 4.17bpw and a Radeon 780M (only this model has been tested; the same template form
 on another model gets the grammar too):
 
@@ -118,11 +129,15 @@ on another model gets the grammar too):
   (thinking on, two calls in one reply, a tool without parameters, an integer argument; 5 seeds each) were
   byte-identical with and without the grammar. Prefill (~780 tok/s at 4K and 8K) and decode (~33 tok/s) speeds
   without `tools` are the same.
+- `tool_choice: "required"` and a named function, 360 replies at temperature 0.6 (thinking on and off, with and without
+  `ENGINE_DENSE_SQ=4`): each held exactly one complete call and no other text. For "What time is it?" with a
+  `current_time` tool, `"auto"` called it in 13 to 30 of 30 replies depending on those settings, a forced call in 30 of 30.
 
 The engine matches calls on token bytes: `serve.py` sends the tokenizer's byte-level BPE table once per worker
 (`caps.tool_grammar`). Tokenizers of another kind, templates with another call form, tools with names the form cannot
-carry, a table the worker refuses, or an older engine binary fall back to unconstrained decoding. `make test-grammar`
-runs the grammar's and the masked sampler's unit tests on the CPU.
+carry, a table the worker refuses, or an older engine binary fall back to unconstrained decoding (or HTTP 400
+when `tool_choice` demands a call). `make test-grammar` runs the grammar's and the masked sampler's unit tests on the
+CPU.
 
 ---
 

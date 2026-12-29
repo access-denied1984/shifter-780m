@@ -255,6 +255,9 @@ int serve_stdio(Model &m) {
         }
         reply({{"pos", m.position()}, {"seconds", s}});
       } else if (op == "begin") {
+        // May come in the middle of a reply, to change the stops and the grammar: it must not reset the KV,
+        // the prompt-lookup history, the rng (without a "seed") or anything else tied to the whole reply.
+        // Only the tokens seen by the presence and repetition penalties start over.
         sp = SampleParams{};
         sp.temperature = r.value("temperature", 0.0f);
         sp.topK = r.value("top_k", 0u);
