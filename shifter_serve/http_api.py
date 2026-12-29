@@ -18,12 +18,20 @@ from shifter_serve.engine import (
 )
 from shifter_serve.generation import Model, THINK_CLOSE_TAG
 from shifter_serve.metrics import Metrics
-from shifter_serve.output import InklingParser, parse_tool_calls
+from shifter_serve.output import (
+    TOOL_CLOSE_TAG,
+    TOOL_OPEN_TAG,
+    InklingParser,
+    parse_tool_calls,
+    parse_tool_calls_at,
+)
 from shifter_serve import responses as responses_api
 
 
 def _think_close_index(held):
     """Index of a think-close tag that ends the reasoning block, or None.
+
+    Not used for Qwen4, where Model.run reports the close by its token.
 
     Matches llama.cpp: the block ends at ``\\n</think>`` (the tag at the start of
     a line) or at a bare ``</think>``. Streaming feeds the tag in as its own
@@ -505,11 +513,26 @@ class Handler(BaseHTTPRequestHandler):
             return {"reasoning": reasoning, "content": content, "calls": calls,
                     "finish": finish, "usage": usage, "stats": stats}
         text, in_think, held, sent_content = "", thinking, "", ""
+        close_at = None  # where in text the tag that ends the thinking starts
+        call_tags = {TOOL_OPEN_TAG: [], TOOL_CLOSE_TAG: []}  # where in text these tokens start, after the thinking
+        token_tags = getattr(m, "token_tags", ())
+        close_by_text = THINK_CLOSE_TAG not in token_tags
+        calls_by_token = TOOL_OPEN_TAG in token_tags
+
+        def on_tag(tag, index):
+            nonlocal close_at
+            if thinking and close_at is None:
+                if tag == THINK_CLOSE_TAG:
+                    close_at = index
+            elif tag in call_tags:
+                call_tags[tag].append(index)
+
         for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
                                 query_split=query_split, preuser_split=preuser_split,
                                 serial=serial, ephemeral=ephemeral,
                                 on_progress=on_progress, images=images, comp_ctx=comp_ctx,
-                                reasoning_budget=budget, stats_out=stats, prompt_text=prompt):
+                                reasoning_budget=budget, stats_out=stats, prompt_text=prompt,
+                                on_tag=on_tag if token_tags else None):
             text += delta
             if fin:
                 finish = fin
@@ -517,9 +540,13 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             held += delta
             if in_think:
-                close_at = _think_close_index(held)
+                held_from = len(text) - len(held)
+                if close_at is None and close_by_text:
+                    i = _think_close_index(held)
+                    if i is not None:
+                        close_at = held_from + i
                 if close_at is not None:
-                    r, held = held[:close_at], held[close_at + len(THINK_CLOSE_TAG):].lstrip("\n")
+                    r, held = text[held_from:close_at], text[close_at + len(THINK_CLOSE_TAG):].lstrip("\n")
                     if r:
                         on_delta("reasoning", r)
                     in_think = False
@@ -533,9 +560,14 @@ class Handler(BaseHTTPRequestHandler):
                     held = held.lstrip("\n")
                     if not held:
                         continue
-                if "<tool_call>" in text.split(THINK_CLOSE_TAG)[-1]:
+                if calls_by_token:
+                    # Calls are sent whole at the end. Trailing whitespace waits, as it may not be in the content.
+                    first_call = next(iter(call_tags[TOOL_OPEN_TAG]), None)
+                    safe = text[len(text) - len(held):first_call].rstrip()
+                elif "<tool_call>" in (text if close_at is None else text[close_at + len(THINK_CLOSE_TAG):]):
                     continue  # tool calls are sent whole at the end
-                safe = held if "<" not in held[-12:] else held[:held.rfind("<")]
+                else:
+                    safe = held if "<" not in held[-12:] else held[:held.rfind("<")]
                 if safe:
                     on_delta("content", safe)
                     sent_content += safe
@@ -544,14 +576,22 @@ class Handler(BaseHTTPRequestHandler):
             raise Preempted
         reasoning, content = "", text
         if thinking:
-            close_at = _think_close_index(text)
-            if close_at is None:
-                close_at = text.find(THINK_CLOSE_TAG)
-            if close_at >= 0:
+            if close_at is None and close_by_text:
+                close_at = _think_close_index(text)
+                if close_at is None and THINK_CLOSE_TAG in text:
+                    close_at = text.find(THINK_CLOSE_TAG)
+            if close_at is not None:
                 reasoning, content = text[:close_at], text[close_at + len(THINK_CLOSE_TAG):]
             else:
                 reasoning, content = text, ""
-        content, calls = parse_tool_calls(content.strip("\n"), body.get("tools"))
+        if calls_by_token:
+            content, calls = parse_tool_calls_at(text, len(text) - len(content), call_tags[TOOL_OPEN_TAG],
+                                                 call_tags[TOOL_CLOSE_TAG], body.get("tools"),
+                                                 cut=not stats["has_next_token"])
+            if not in_think:
+                held = content[len(sent_content):]
+        else:
+            content, calls = parse_tool_calls(content.strip("\n"), body.get("tools"))
         if calls:
             finish = "tool_calls"
         usage = self._build_usage(m, stats, reasoning)

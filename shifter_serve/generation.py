@@ -33,6 +33,7 @@ from .engine import (
     WorkerInputError,
     _mem_available_mib,
 )
+from .output import TOOL_CLOSE_TAG, TOOL_OPEN_TAG
 from .paths import sqref
 from .prompt import (
     DEFAULT_IMAGE_MIN_PIXELS,
@@ -47,14 +48,13 @@ from .tool_grammar import TOOL_XML_RE, token_byte_table, tool_grammar_tools
 
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
 QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
-# The following helps AI agents split the thinking block from the answer. The
-# close tag is recognised only at a line boundary (start of the buffer, start of
-# a line, or just arrived at the end of the buffer), matching llama.cpp; a tag
-# found mid-line is kept as reasoning instead, so it cannot close early and leak
-# reasoning into the answer. The LLM will not use the close tag as normal text
-# or while calling tools, so the first boundary-tag ends the block.
+# These tags split the thinking block from the answer. For Qwen4 the block ends at the close
+# tag's own token, wherever that stands in a line; the same text spelled with ordinary tokens
+# is not a close. For other models the end is found by text (http_api._think_close_index).
+# Qwen4's tool calls are found by the tokens of their tags in the same way.
 THINK_OPEN_TAG = "<think" + ">"
 THINK_CLOSE_TAG = "</think" + ">"
+OUTPUT_TAGS = frozenset((THINK_CLOSE_TAG, TOOL_OPEN_TAG, TOOL_CLOSE_TAG))
 
 
 BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compaction
@@ -68,6 +68,7 @@ DEFAULT_MAX_TOKENS = 0
 
 class Model:
     tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
+    token_tags = frozenset()  # the OUTPUT_TAGS to find by their token (Qwen4), not by text
     # Per-run task identifier published as /slots id_task (llama.cpp's task id
     # analogue); run() increments it, so a class default keeps partial Model
     # instances (tests) working without an explicit __init__.
@@ -107,6 +108,7 @@ class Model:
             else:
                 tmpl_src = g.meta["tokenizer.chat_template"]
             default_name = "inkling-2-mini" if self.is_inkling else ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-a3b-sq4")
+        self.token_tags = self._find_token_tags()
         from jinja2.sandbox import ImmutableSandboxedEnvironment
 
         def raise_exception(msg):
@@ -189,6 +191,19 @@ class Model:
         if g is not None:
             del g
 
+    def _single_token(self, text):
+        """The id of the one token that spells `text`, or None."""
+        ids = self.tok.encode(text, add_special_tokens=False).ids
+        return ids[0] if len(ids) == 1 and self.tok.decode(ids, skip_special_tokens=False) == text else None
+
+    def _find_token_tags(self):
+        """The value of token_tags: the call tags only as a pair and together with `</think>`."""
+        if not self.is_qwen4 or self._single_token(THINK_CLOSE_TAG) is None:
+            return frozenset()
+        if any(self._single_token(tag) is None for tag in OUTPUT_TAGS):
+            return frozenset((THINK_CLOSE_TAG,))
+        return OUTPUT_TAGS
+
     def _init_tool_grammar(self, template_src, enabled):
         """Token ids of the tool-call grammar for this model, or None (then calls are parsed as written).
 
@@ -197,9 +212,7 @@ class Model:
         if not enabled or not TOOL_XML_RE.search(template_src) or not self.engine.caps.get("tool_grammar"):
             return None
 
-        def one(text):
-            ids = self.tok.encode(text, add_special_tokens=False).ids
-            return ids[0] if len(ids) == 1 and self.tok.decode(ids, skip_special_tokens=False) == text else None
+        one = self._single_token
         base = {"trigger": one("<tool_call>"), "think_open": one("<think>"), "think_close": one("</think>")}
         table = token_byte_table(json.loads(self.tok.to_str()), self.engine.vocab)
         if base["trigger"] is None or table is None:
@@ -891,14 +904,16 @@ class Model:
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
             skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None,
             reasoning_budget=None, serial=None, preuser_split=None, *, stats_out=None,
-            prompt_text=None):
+            prompt_text=None, on_tag=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout.
 
         reasoning_budget is None or (remaining_tokens, close_token_id); while it is
         active, consumed samples are charged and the close token is forced at zero.
         stats_out, when given, receives the completed run's counters once under the lock.
         prompt_text, when given, is the rendered prompt text published to GET /slots
-        as the slot's prompt (llama.cpp detokenizes its prompt tokens instead)."""
+        as the slot's prompt (llama.cpp detokenizes its prompt tokens instead).
+        on_tag, when given, is called as on_tag(tag, position in the generated text) for each
+        token that is one of OUTPUT_TAGS, just before the piece that ends with it is yielded."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
         # Without a limit in the request the reply may run to the end of the context, as with the OpenAI API
@@ -910,7 +925,6 @@ class Model:
             stops = [stops]
         e = self.engine
         budget = None
-        close_text = THINK_CLOSE_TAG
         if reasoning_budget is not None and not ephemeral:
             left, close_id = reasoning_budget
             budget = {"active": True, "left": int(left)}
@@ -982,18 +996,23 @@ class Model:
                         break
                     out.append(tok)
                     live["decoded"] = len(out)
-                    canonical_close = budget is not None and budget["active"] and tok == close_id
-                    if budget is not None and budget["active"] and not canonical_close:
-                        budget["left"] -= 1
+                    tag = None
+                    if on_tag is not None or (budget is not None and budget["active"]):
+                        piece = self.tok.decode([tok], skip_special_tokens=skip_special_tokens)
+                        tag = piece if piece in OUTPUT_TAGS else None
+                    if budget is not None and budget["active"]:
+                        if tag == THINK_CLOSE_TAG:
+                            budget["active"] = False
+                        else:
+                            budget["left"] -= 1
                     prev = self.tok.decode(out[pre:rd], skip_special_tokens=skip_special_tokens)
                     cur = self.tok.decode(out[pre:], skip_special_tokens=skip_special_tokens)
                     delta = cur[len(prev):]
-                    if canonical_close:
-                        # Flush buffered bytes at the committed close before resuming answer decoding.
-                        if not cur.startswith(prev) or not delta.endswith(close_text):
-                            delta = self.tok.decode(out[rd:-1], skip_special_tokens=skip_special_tokens) + close_text
+                    if tag is not None:
+                        # Flush buffered bytes at the committed tag before decoding what follows it.
+                        if not cur.startswith(prev) or not delta.endswith(tag):
+                            delta = self.tok.decode(out[rd:-1], skip_special_tokens=skip_special_tokens) + tag
                         pre = rd = len(out)
-                        budget["active"] = False
                     else:
                         if not delta or cur.endswith("\ufffd"):
                             continue
@@ -1008,9 +1027,8 @@ class Model:
                         stop_word = True
                         clean = True
                         break
-                    if budget is not None and budget["active"] and (
-                            close_text in full[max(0, len(text) - len(close_text) + 1):]):
-                        budget["active"] = False
+                    if tag is not None and on_tag is not None:
+                        on_tag(tag, len(full) - len(tag))
                     live["generated"] = full
                     yield delta, None
                     text = full
