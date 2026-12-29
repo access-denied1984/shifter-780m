@@ -103,8 +103,16 @@ is untouched. Once `<tool_call>` is sampled, only the canonical form is allowed:
 - parameter names come from that tool's schema `properties`, each at most once (any name when the schema has no
   `properties` or sets `additionalProperties: true`; none with `additionalProperties: false` and no `properties`);
 - `</function>` comes only after every `required` parameter (`required` counts only with declared `properties`);
-- values are free text up to `</parameter>`;
+- values are free text up to `</parameter>`, or, when they quote this form themselves (see below), up to the end of
+  the call;
 - no special token, so neither a stop token nor a second `<tool_call>` cuts a call short.
+
+The form has no escaping, so a value that quotes it (a file with an example call, XML with `<parameter ...>`) may
+hold text that looks like its own end. Once a value contains `<parameter`, or text follows a `</parameter>`, the rest
+of the call is free text up to `</function>` and the `</tool_call>` token. For Qwen4 the server splits it into
+parameters when it is complete; for other models a value still ends at the first `</parameter>`. In such a call a
+missing required parameter or an undeclared name is not prevented; the client gets the call as the model wrote it. The
+same holds for a call that ends without closing its last parameter.
 
 The mask applies to drafted and verified tokens too, so speculative decoding stays lossless with respect to the
 constrained distribution. `tool_choice: "none"` turns it off for a request, `--no-tool-grammar` for the server.

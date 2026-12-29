@@ -9,8 +9,17 @@
 // NAME is one of the request's tools, PARAM one of that tool's declared parameters (any name when the
 // schema declares none), each at most once, and `</function>` only once every required parameter is
 // there. VALUE is free text up to the first `</parameter>` (the template writes it as value + "\n").
+//
+// The form has no escaping, so a value that quotes it (a file with an example call) may hold `</parameter>`
+// too, and which one is the call's own cannot be known yet. Once a value spells `<parameter`, or text
+// follows a `</parameter>`, the rest of the call is free text (State::quoted) and names and required
+// parameters are no longer checked. A value also ends, and the call with it, at `</function>`, optional white
+// space and the `</tool_call>` token, which quoted text never holds; for a quoted value that is the only end.
+// For Qwen4 the server then finds the parameters (_whole_params in shifter_serve/output.py); for other models it
+// still ends a value at the first `</parameter>`.
+//
 // Inside a call no special token is allowed except where the form spells it out, so neither a stop token
-// (EOS included: a value ends at `</parameter>` or at max_tokens) nor a second `<tool_call>` can cut a call
+// (EOS included: a value ends as above or at max_tokens) nor a second `<tool_call>` can cut a call
 // short. After `</tool_call>` the grammar is inactive again.
 #pragma once
 #include <bitset>
@@ -59,9 +68,11 @@ public:
     Mode mode = Mode::Free;
     uint8_t next = 0;        // Lit: what follows the literal (a Next value)
     uint16_t lit = 0;        // Lit: index into the literal table
-    uint16_t pos = 0;        // Lit: bytes matched; Value: bytes of `</parameter>` matched
+    uint16_t pos = 0;        // Lit: bytes matched
+    bool paramDone = false;  // the call has a complete parameter
+    bool quoted = false;     // Value: free text until the end of the call
     int16_t tool = -1;       // the call's tool once its name is closed
-    std::string buf;         // Name / PName / Alt: bytes so far
+    std::string buf;         // Name / PName / Alt: bytes so far; Value: those of a tag it may be spelling
     uint64_t used = 0;       // bit i: params[i] of `tool` already given
   };
 
@@ -96,6 +107,8 @@ public:
 private:
   enum Next : uint8_t { ToName, ToAlt, ToValue, ToFree };
   bool step(State &s, unsigned char c) const;
+  bool valueMayGoOn(const State &s) const;   // after a `</parameter>` that may have been text of its value
+  bool valueGoesOnWith(const State &s, unsigned char c) const;   // `c` shows that it was
   std::bitset<256> firstBytes(const State &s) const;
   bool requiredDone(const State &s) const;
   bool paramLeft(const State &s) const;   // another `<parameter=` can still name a parameter

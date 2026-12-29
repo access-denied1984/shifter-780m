@@ -179,21 +179,89 @@ int main() {
     CHECK(!g.advance(t, T("<parameter=")));
     CHECK(g.advance(u, T("</function>")));
   }
-  // A value is free text, `<` and `</` included, up to the first `</parameter>`; specials are refused in it.
+  // A value is free text, `<` and `</` included, up to `</parameter>`; specials are refused in it.
   {
     auto s = g.start();
     CHECK(feed(g, s, {TC, T("\n"), T("<"), T("function"), T("=read"), T("_file"), T(">"), T("\n"),
                       T("<parameter="), T("path"), T(">"), T("\n")}) == 12);
     CHECK(feed(g, s, {T("<"), T("</"), T("x"), T("hello world"), T("<tool_call>"), T("\n</"), T("parameter>")}) == 7);
     auto t = s;
-    CHECK(!g.advance(t, T("x")));      // after `</parameter>` only `\n`
-    t = s;
     CHECK(g.advance(t, T("\n")));
     auto u = g.start();
     CHECK(feed(g, u, {TC, T("\n"), T("<"), T("function"), T("=read"), T("_file"), T(">"), T("\n"),
                       T("<parameter="), T("path"), T(">"), T("\n"), T("x")}) == 13);
     CHECK(!g.advance(u, END));         // a stop cannot end a call inside a value
     CHECK(!g.advance(u, TC));          // nor can a second `<tool_call>`
+  }
+  // After `</parameter>` a newline and a tag go on with the call; anything else shows that it was text.
+  const std::vector<uint32_t> params = {TC, T("\n"), T("<"), T("function"), T("=read"), T("_file"), T(">"), T("\n"),
+                                        T("<parameter=")};
+  {
+    auto s = g.start();
+    CHECK(feed(g, s, params) == params.size());
+    CHECK(feed(g, s, {T("path"), T(">"), T("\n"), T("x"), T("</parameter>")}) == 5);
+    CHECK(!g.mask(s).narrow());
+    auto t = s;
+    CHECK(feed(g, t, {T("x"), T("\n"), T("</parameter>"), T("\n"), T("</function>"), T("\n"), TCE}) == 7);
+    CHECK(!ToolGrammar::active(t));
+    CHECK(g.advance(s, T("\n")));
+    t = s;
+    CHECK(feed(g, t, {T("x"), T("</parameter>"), T("x")}) == 3);   // text on the next line, too
+    t = s;
+    CHECK(feed(g, t, {T("<parameter="), T("x")}) == 1);   // not a declared name
+    t = s;
+    CHECK(feed(g, t, {T("</"), T("x")}) == 1);
+    t = s;
+    CHECK(!g.advance(t, END));
+  }
+  // While the required `path` is missing, only the same line can show it; the next one has to name a parameter.
+  {
+    auto s = g.start();
+    CHECK(feed(g, s, params) == params.size());
+    CHECK(feed(g, s, {T("count"), T(">"), T("\n"), T("3"), T("</parameter>")}) == 5);
+    auto t = s;
+    CHECK(g.advance(t, T("x")));
+    CHECK(g.advance(s, T("\n")));
+    for (const char *piece : {"</", "\n", "x"}) {
+      t = s;
+      CHECK(!g.advance(t, T(piece)));
+    }
+    CHECK(g.advance(s, T("<parameter=")));
+  }
+  // A parameter closed twice is refused at once, whether or not a required one is missing.
+  for (const char *name : {"path", "count"}) {
+    auto s = g.start();
+    CHECK(feed(g, s, params) == params.size());
+    CHECK(feed(g, s, {T(name), T(">"), T("\n"), T("x"), T("</parameter>"), T("\n")}) == 6);
+    CHECK(!g.advance(s, T("</parameter>")));
+  }
+  // A value that quotes a whole call goes on after it, whatever its parameters. The call ends at `</function>`
+  // and the `</tool_call>` token; no other special token fits in between.
+  {
+    auto s = g.start();
+    CHECK(feed(g, s, params) == params.size());
+    CHECK(feed(g, s, {T("path"), T(">"), T("\n")}) == 3);
+    const std::vector<uint32_t> example = {
+        T("<tool_call>"), T("\n"), T("<"), T("function="), T("x"), T(">"), T("\n"),
+        T("<parameter="), T("x"), T(">"), T("\n"), T("3"), T("\n"), T("</parameter>"), T("\n"),
+        T("<parameter="), T("count"), T(">"), T("\n"), T("3"), T("\n"), T("</parameter>"), T("\n"),
+        T("</function>"), T("\n"), T("</"), T("tool_call>"), T("\n")};
+    CHECK(feed(g, s, example) == example.size());
+    CHECK(ToolGrammar::active(s));
+    for (uint32_t tok : {END, TC, TCE})
+      CHECK(!g.mask(s)(tok));
+    CHECK(feed(g, s, {T("</parameter>"), T("\n"), T("</function>"), T("\n")}) == 4);
+    for (uint32_t tok = 0; tok < v.bytes.size(); ++tok)
+      CHECK(g.mask(s)(tok) == (!v.special[tok] || tok == TCE));
+    CHECK(g.advance(s, TCE));
+    CHECK(!ToolGrammar::active(s));
+  }
+  // The same end closes a call whose last parameter was never closed.
+  {
+    auto s = g.start();
+    CHECK(feed(g, s, params) == params.size());
+    CHECK(feed(g, s, {T("path"), T(">"), T("\n"), T("x"), T("\n"), T("</function>"), T("\n"), TCE}) == 8);
+    CHECK(!ToolGrammar::active(s));
   }
   // The call ends exactly at `</tool_call>`; inside a thinking block the trigger does not count.
   {
@@ -317,7 +385,9 @@ int main() {
     auto value = g.start();
     CHECK(feed(g, value, {TC, T("\n"), T("<"), T("function"), T("=read"), T("_file"), T(">"), T("\n"),
                           T("<parameter="), T("path"), T(">"), T("\n")}) == 12);
-    for (const auto *st : {&name, &value}) {
+    auto quote = value;
+    CHECK(feed(g, quote, {T("<parameter="), T("</function>"), T("\n")}) == 3);
+    for (const auto *st : {&name, &value, &quote}) {
       auto mask = g.mask(*st);
       Allow allow{mask, mask.narrow()};
       const SparseDist p = sample_dist(target, {}, sp, seen, &allow);

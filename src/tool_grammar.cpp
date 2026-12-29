@@ -6,8 +6,7 @@
 namespace eng {
 
 namespace {
-constexpr const char *kParamClose = "</parameter>";
-constexpr uint16_t kParamCloseLen = 12;
+const std::string kParamOpen = "<parameter", kParamClose = "</parameter>", kCallClose = "</tool_call>";
 // Literal table indices.
 constexpr uint16_t L_OPEN = 0, L_NL = 1, L_END = 2;
 // Alternatives after a function name or a parameter.
@@ -72,11 +71,37 @@ bool ToolGrammar::paramLeft(const State &s) const {
   return t.anyParams || s.used != all;
 }
 
+static bool isSpace(unsigned char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+
 static bool startsWith(const std::string &whole, const std::string &prefix) {
   return whole.size() >= prefix.size() && whole.compare(0, prefix.size(), prefix) == 0;
 }
 
+bool ToolGrammar::valueMayGoOn(const State &s) const {
+  if (!s.paramDone)
+    return false;
+  if (s.mode == Mode::Lit)
+    return s.next == ToAlt;
+  // On the next line a missing required parameter is due.
+  return s.mode == Mode::Alt && s.buf.empty() && requiredDone(s);
+}
+
+bool ToolGrammar::valueGoesOnWith(const State &s, unsigned char c) const {
+  // A tag has to be the call's own: the model sometimes closes a parameter twice.
+  if (!valueMayGoOn(s) || c == '<')
+    return false;
+  if (s.mode == Mode::Alt)
+    return true;
+  return c != '\n' && (!isSpace(c) || requiredDone(s));
+}
+
 bool ToolGrammar::step(State &s, unsigned char c) const {
+  if (valueGoesOnWith(s, c)) {
+    s.mode = Mode::Value;
+    s.quoted = true;
+    s.buf.clear();
+    return true;
+  }
   switch (s.mode) {
   case Mode::Free:
   case Mode::Think:
@@ -98,7 +123,7 @@ bool ToolGrammar::step(State &s, unsigned char c) const {
       break;
     case ToValue:
       s.mode = Mode::Value;
-      s.pos = 0;
+      s.buf.clear();
       break;
     case ToFree:
       s = State{};   // the call is complete; the trigger may start another one
@@ -166,12 +191,22 @@ bool ToolGrammar::step(State &s, unsigned char c) const {
     return false;
   }
   case Mode::Value: {
-    if (c == static_cast<unsigned char>(kParamClose[s.pos])) {
-      if (++s.pos == kParamCloseLen)
-        enterLit(s, L_NL, ToAlt);
+    if (s.buf == kAltEnd && isSpace(c))
+      return true;   // the `</tool_call>` token may still follow
+    if (c == '<')
+      s.buf.clear();
+    else if (s.buf.empty())
+      return true;
+    s.buf.push_back(char(c));
+    if (s.buf == kParamClose && !s.quoted) {
+      s.paramDone = true;
+      enterLit(s, L_NL, ToAlt);
       return true;
     }
-    s.pos = (c == '<') ? 1 : 0;
+    if (s.buf == kParamOpen)
+      s.quoted = true;
+    if (!startsWith(kParamOpen, s.buf) && !startsWith(kParamClose, s.buf) && !startsWith(kAltEnd, s.buf))
+      s.buf.clear();
     return true;
   }
   }
@@ -197,6 +232,10 @@ bool ToolGrammar::advance(State &s, uint32_t tok) const {
   if (b.empty())
     return false;
   const bool special = vocab_.special(tok);
+  if (special && s.mode == Mode::Value && s.buf == kAltEnd && b == kCallClose) {
+    s = State{};
+    return true;
+  }
   State t = s;
   for (unsigned char c : b) {
     if (t.mode == Mode::Free)
@@ -212,6 +251,10 @@ bool ToolGrammar::advance(State &s, uint32_t tok) const {
 
 std::bitset<256> ToolGrammar::firstBytes(const State &s) const {
   std::bitset<256> out;
+  if (valueMayGoOn(s)) {
+    out.set();   // step() refuses the few bytes that cannot follow
+    return out;
+  }
   // The byte after `prefix` in `word`, when `word` continues it.
   auto next = [&out](const std::string &word, const std::string &prefix) {
     if (word.size() > prefix.size() && startsWith(word, prefix))
@@ -264,6 +307,8 @@ std::bitset<256> ToolGrammar::firstBytes(const State &s) const {
 ToolGrammar::Mask::Mask(const ToolGrammar &g, State s) : g_(&g), s_(std::move(s)), first_(g.firstBytes(s_)) {}
 
 bool ToolGrammar::Mask::narrow() const {
+  if (g_->valueMayGoOn(s_))
+    return false;
   switch (s_.mode) {
   case Mode::Lit:
   case Mode::Name:
