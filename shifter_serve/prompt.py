@@ -5,12 +5,16 @@ import json
 import math
 import os
 import urllib.request
+import uuid
 
 from .paths import sqref
 
 
 DEFAULT_IMAGE_MIN_PIXELS = 65536
 DEFAULT_IMAGE_MAX_TOKENS = 4096
+# Stands before every control token that a Qwen4 chat template writes, so that after rendering they
+# can be told from the same strings in client data. Never leaves the prompt encoder.
+TEMPLATE_MARK = f"__SHIFTER_CTL_{uuid.uuid4().hex[:12]}__"
 
 
 def find_mmproj_file(model_path):

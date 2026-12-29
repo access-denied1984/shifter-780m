@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from functools import cached_property
 
 from compaction import (
     CompactionConfig,
@@ -37,6 +38,7 @@ from .output import TOOL_CLOSE_TAG, TOOL_OPEN_TAG
 from .paths import sqref
 from .prompt import (
     DEFAULT_IMAGE_MIN_PIXELS,
+    TEMPLATE_MARK,
     _extract_image_url,
     _load_tokenizer,
     fetch_image_bytes,
@@ -121,7 +123,7 @@ class Model:
         env.globals["raise_exception"] = raise_exception
         env.filters["tojson"] = _tojson
         tmpl_src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tmpl_src)
-        self.template = env.from_string(tmpl_src)
+        self.template = env.from_string(self._mark_control(tmpl_src))
         self.name = args.name or default_name
         self.reasoning_budget = getattr(args, "reasoning_budget", -1)
         if self.reasoning_budget >= 0 and not self.is_qwen4:
@@ -390,6 +392,35 @@ class Model:
             self._img_cache[key] = rec
         return rec
 
+    @cached_property
+    def _control_re(self):
+        """Matches the string of any added (control) token, longest first."""
+        added = sorted((t.content for t in self.tok.get_added_tokens_decoder().values()), key=len, reverse=True)
+        return re.compile("|".join(map(re.escape, added)))
+
+    def _mark_control(self, text):
+        """Qwen4 template text with TEMPLATE_MARK before each control token it writes."""
+        return self._control_re.sub(lambda m: TEMPLATE_MARK + m[0], text) if self.is_qwen4 else text
+
+    def _encode(self, text):
+        """Token ids of rendered text. Where the template's control tokens are marked, the same strings
+        without a mark are client data and become ordinary tokens, as in Qwen4's own encoder."""
+        plain = text.replace(TEMPLATE_MARK, "")
+        marks = text.count(TEMPLATE_MARK)
+        if not marks or marks == len(self._control_re.findall(plain)):
+            return self.tok.encode(plain, add_special_tokens=False).ids
+        ids = []
+        normalizer = self.tok.normalizer
+        for i, piece in enumerate(re.split(f"{TEMPLATE_MARK}({self._control_re.pattern})", text)):
+            if i % 2:
+                ids.append(self.tok.token_to_id(piece))
+            else:  # the tokenizer's own steps after its search for added tokens
+                if normalizer is not None:
+                    piece = normalizer.normalize_str(piece)
+                for word, _ in self.tok.pre_tokenizer.pre_tokenize_str(piece):
+                    ids += [t.id for t in self.tok.model.tokenize(word)]
+        return ids
+
     def _substitute_images(self, msgs):
         """Replace image parts with unique sentinels so Jinja preserves order cleanly."""
         uid = uuid.uuid4().hex[:12]
@@ -410,7 +441,7 @@ class Model:
                         tag = f"__SHIFTER_IMG_{uid}_{idx}__"
                         idx += 1
                         sentinels[tag] = info
-                        new_parts.append({"type": "text", "text": f"<|vision_start|>{tag}<|vision_end|>"})
+                        new_parts.append({"type": "text", "text": self._mark_control(f"<|vision_start|>{tag}<|vision_end|>")})
                         changed = True
                     else:
                         new_parts.append(part)
@@ -424,20 +455,20 @@ class Model:
 
     def _encode_with_sentinels(self, text, sentinels):
         if not sentinels:
-            return self.tok.encode(text, add_special_tokens=False).ids, []
+            return self._encode(text), []
         pat = re.compile("|".join(re.escape(k) for k in sentinels))
         keys = []
         spans = []
         pos = 0
         for m in pat.finditer(text):
             if m.start() > pos:
-                keys.extend(self.tok.encode(text[pos:m.start()], add_special_tokens=False).ids)
+                keys.extend(self._encode(text[pos:m.start()]))
             info = sentinels[m.group(0)]
             spans.append({"offset": len(keys), **info})
             keys.extend([(QWEN4_IMAGE_TOKEN_ID, info["hash"])] * info["n_vis"])
             pos = m.end()
         if pos < len(text):
-            keys.extend(self.tok.encode(text[pos:], add_special_tokens=False).ids)
+            keys.extend(self._encode(text[pos:]))
         return keys, spans
 
     def _count_text_tokens(self, text):
@@ -480,7 +511,7 @@ class Model:
         if add_generation_prompt and self.is_inkling and not tools and tkw.get("reasoning_effort") in (0.0, "none"):
             prompt += "<|message_model|><|content_text|>"
         keys, spans = self._encode_with_sentinels(prompt, sentinels)
-        return prompt, keys, spans, msgs_sub, sentinels
+        return prompt.replace(TEMPLATE_MARK, ""), keys, spans, msgs_sub, sentinels
 
     def chat_reasoning_budget(self, body, ephemeral):
         cap = body.get("reasoning_budget_tokens", -1 if ephemeral else self.reasoning_budget)
@@ -860,7 +891,7 @@ class Model:
                     messages=msgs[:first_non_sys] + [{"role": "user", "content": sentinel}],
                     tools=tools, add_generation_prompt=False, **kwargs,
                 )
-                marker = ("<|message_user|><|content_text|>" if self.is_inkling else "<|im_start|>user\n") + sentinel
+                marker = ("<|message_user|><|content_text|>" if self.is_inkling else self._mark_control("<|im_start|>user\n")) + sentinel
                 idx = probe.rfind(marker)
                 if idx > 0:
                     s, _ = self._encode_with_sentinels(probe[:idx], sentinels)
