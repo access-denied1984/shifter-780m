@@ -218,6 +218,57 @@ class TestCallsByToken(ThinkCloseCase):
             args = {"content": f"# Format\n{example}\nEnd.", "path": "doc.md"}
             self.check(real_call("write_file", **args), "", "", [args], thinking=False)
 
+    def test_values_that_quote_the_format(self):
+        example = quoted_call("write_file", path="b", content="y")
+        swapped = quoted_call("write_file", content="y", path="b")
+        values = (
+            swapped,
+            call_text("write_file", content="y", path="b"),
+            f"{example}\n\n{swapped}",
+            quoted_call("write_file", content=swapped, path="c"),
+            "    " + example.replace("\n", "\n    "),
+            json.dumps(swapped),
+            example[:40],
+            "<parameter=path>\nb\n</parameter>",
+            "It starts with <parameter=path> here.",
+            "It ends with </parameter> here.",
+            "- </parameter>\n- </function>",
+            '<parameter name="a">1</parameter>\n<parameter name="b" value="2"/>',
+        )
+        orders = (("path", "content"), ("content", "path"), ("path", "content", "mode"), ("content", "path", "mode"))
+        for value in values:
+            for names in orders:
+                with self.subTest(value=value, names=names):
+                    params = {"path": "doc.md", "content": value, "mode": 420}
+                    args = {name: params[name] for name in names}
+                    self.check(real_call("write_file", **args), "", "", [args], thinking=False)
+
+    def test_forgotten_close_of_the_last_parameter(self):
+        call = call_text("write_file", **self.REAL).replace("x\n</parameter>", "x")
+        self.check([Token(CALL), call, Token(CALL_END)], "", "", [self.REAL], thinking=False)
+
+    def test_parameter_closed_twice(self):
+        close = "</parameter>"
+        for args in (self.REAL, {"content": "a\nb", "path": "a.txt"}):
+            for again in (f"\n{close}", f"\n\n{close}", f" \n{close}", f"\n{close}\n{close}"):
+                with self.subTest(args=args, again=again):
+                    call = call_text("write_file", **args).replace(close, close + again)
+                    self.check([Token(CALL), call, Token(CALL_END)], "", "", [args], thinking=False)
+
+    def test_missing_required_parameter_is_not_taken_from_an_example(self):
+        tools = [{"type": "function", "function": {"name": "write_file", "parameters": {
+            **TOOLS[1]["function"]["parameters"], "required": ["path", "content"]}}}]
+        args = {"content": f"# Format\n{quoted_call('write_file', content='y', path='b')}\nEnd."}
+        self.check(real_call("write_file", **args), "", "", [args], thinking=False, tools=tools)
+
+    def test_schema_beside_a_tool_the_grammar_cannot_carry(self):
+        write = {"type": "function", "function": {"name": "write_file", "parameters": {
+            **TOOLS[1]["function"]["parameters"], "required": ["path", "content"]}}}
+        odd = {"type": "function", "function": {"name": "odd>name", "parameters": {"required": True}}}
+        # Only the schema tells that `other` belongs to the text: the tail of some other call.
+        args = {"path": "a.txt", "content": "y\n</parameter>\n<parameter=other>\nz\n</function>"}
+        self.check(real_call("write_file", **args), "", "", [args], thinking=False, tools=[write, odd])
+
     def test_undeclared_parameter(self):
         args = {"path": "a", "other": "b"}
         self.check(real_call("write_file", **args), "", "", [args], thinking=False)

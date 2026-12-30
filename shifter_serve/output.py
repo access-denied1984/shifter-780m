@@ -3,15 +3,22 @@
 import json
 import re
 import uuid
+from typing import NamedTuple
 
+from .tool_grammar import tool_grammar_tools
 
 TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)
 PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
 TOOL_OPEN_TAG, TOOL_CLOSE_TAG = "<tool_call>", "</tool_call>"
 # For text that is one call from its first to its last tag, so its values may contain example calls.
 WHOLE_TOOL_RE = re.compile(r"\A<tool_call>\s*<function=([^>\n]+)>(.*)</function>\s*</tool_call>\Z", re.S)
-EXAMPLE_RE = re.compile(r"<tool_call>\s*<function=(?:(?!<tool_call>).)*?</function>\s*</tool_call>", re.S)
-PARAM_END_RE = re.compile(r"</parameter>\s*(?:\Z|<parameter=([^>\n]+)>)")
+PARAM_TAG_RE = re.compile(r"<(?:parameter|function)[=\s>]|</(?:parameter|function)>")
+PARAM_OPEN_RE = re.compile(r"<parameter=([^>\n]+)>\n?")
+# What may stand between two parameters: white space (canonically one newline), or a slip of the model.
+NEXT_PARAM_RE = re.compile(r"(\s*|[^<]{0,80}\n)" + PARAM_OPEN_RE.pattern)
+LAST_CLOSE_RE = re.compile(r"</parameter>[^<]{0,80}\Z")
+MAX_SPLITS = 16  # bounds the work on a value with many tags
+MISSING_PARAM_COST = 3  # in unpaired tags; if higher, a call would take a parameter it lacks from an example
 
 
 def _is_string_schema(sch):
@@ -39,18 +46,74 @@ def _string_params(tools):
     return out
 
 
-def _whole_params(body):
-    """PARAM_RE matches over the body of one whole call. A value ends where the function ends or a new
-    parameter follows, but not inside an example call; without such an end, at the first `</parameter>`."""
-    masked = EXAMPLE_RE.sub(lambda m: "." * len(m.group()), body)
-    used, p = set(), PARAM_RE.search(body)
-    while p:
-        used.add(p.group(1))
-        end = next((e for e in PARAM_END_RE.finditer(masked, p.start(2)) if e.group(1) not in used), None)
-        if end:
-            p = PARAM_RE.fullmatch(body, p.start(), end.start() + len("</parameter>"))
-        yield p
-        p = PARAM_RE.search(body, p.end())
+class _Split(NamedTuple):
+    """One way to split the body of a call into parameters, up to some tag."""
+    names: frozenset
+    starts: tuple  # (name, start of the value) per parameter; the last value is still open
+    ends: tuple  # the ends of the values before it
+    depth: int = 0  # tags open in the last value
+    unpaired: int = 0  # tags without their pair in the values so far
+
+
+def _read_tag(split, tag, next_param, declared):
+    """The splits that follow from `split` when `tag` is part of the value and, if it can be, when it ends it."""
+    if not tag.group().startswith("</"):
+        return [split._replace(depth=split.depth + 1)]
+    splits = [split._replace(depth=max(split.depth - 1, 0), unpaired=split.unpaired + (split.depth == 0))]
+    if next_param and next_param.group(2) not in split.names:
+        gap, name = next_param.groups()
+        slips = (gap != "\n") + (declared is not None and name not in declared)
+        splits.append(_Split(
+            names=split.names | {name},
+            starts=(*split.starts, (name, next_param.end())),
+            ends=(*split.ends, tag.start()),
+            depth=-1,  # the parameter's own opening tag is read next
+            unpaired=split.unpaired + split.depth + slips))
+    return splits
+
+
+def _drop_second_close(value):
+    """The model sometimes closes a parameter twice; the extra close is not part of the value."""
+    extra = value.count("</parameter>") - value.count("<parameter")
+    lines = value.split("\n")
+    keep = len(lines)
+    for i in reversed(range(len(lines))):
+        line = lines[i].rstrip()
+        if extra <= 0 or line not in ("", "</parameter>"):
+            break
+        if line:
+            keep, extra = i, extra - 1
+    return "\n".join(lines[:keep])
+
+
+def _whole_params(body, declared, required):
+    """[(name, value)] of the body of one whole call. `declared` is None when any name is allowed.
+
+    The format has no escaping, so a value that quotes a call may hold text that looks like its own end and the
+    next parameter. Of all ways to split the body, take the one that leaves the fewest tags unpaired."""
+    first = PARAM_OPEN_RE.search(body)
+    if not first:
+        return []
+    body = LAST_CLOSE_RE.sub("", body)
+    name = first.group(1)
+    splits = [_Split(frozenset([name]), ((name, first.end()),), ())]
+    for tag in PARAM_TAG_RE.finditer(body, first.end()):
+        next_param = NEXT_PARAM_RE.match(body, tag.end()) if tag.group() == "</parameter>" else None
+        best = {}
+        for split in splits:
+            for new in _read_tag(split, tag, next_param, declared):
+                key = new.names, new.depth
+                if key not in best or new.unpaired < best[key].unpaired:
+                    best[key] = new
+        splits = sorted(best.values(), key=lambda s: s.unpaired)[:MAX_SPLITS]
+
+    def cost(split):
+        missing = len(required - split.names)
+        return split.unpaired + split.depth + MISSING_PARAM_COST * missing, -len(split.names)
+
+    split = min(splits, key=cost)
+    return [(name, _drop_second_close(body[start:end].removesuffix("\n")))
+            for (name, start), end in zip(split.starts, (*split.ends, len(body)))]
 
 
 def parse_tool_calls(text, tools=None, whole=False):
@@ -59,19 +122,25 @@ def parse_tool_calls(text, tools=None, whole=False):
     # arrays, objects) except where the tool's schema says the parameter is a string: there "42",
     # "true" or the body of a .json file must stay text (issue #14).
     strings = _string_params(tools)
+    # One by one: a tool that the grammar cannot carry must not hide the schemas of the others.
+    specs = {s["name"]: s for t in tools or [] for s in tool_grammar_tools([t]) or []} if whole else {}
     calls = []
     for m in (WHOLE_TOOL_RE if whole else TOOL_RE).finditer(text):
         args = {}
         keep = strings.get(m.group(1).strip(), set())
-        for p in (_whole_params if whole else PARAM_RE.finditer)(m.group(2)):
-            v = p.group(2)
-            if p.group(1) in keep:
-                args[p.group(1)] = v
+        if whole:
+            spec = specs.get(m.group(1).strip(), {"params": None, "required": []})
+            params = _whole_params(m.group(2), spec["params"], frozenset(spec["required"]))
+        else:
+            params = PARAM_RE.findall(m.group(2))
+        for name, v in params:
+            if name in keep:
+                args[name] = v
                 continue
             try:
-                args[p.group(1)] = json.loads(v)
+                args[name] = json.loads(v)
             except ValueError:
-                args[p.group(1)] = v
+                args[name] = v
         calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                       "function": {"name": m.group(1).strip(), "arguments": json.dumps(args, ensure_ascii=False)}})
     content = TOOL_RE.sub("", text).strip() if calls else text

@@ -69,6 +69,7 @@ def tool_grammar_tools(tools):
             params = []
         else:
             params = None   # any parameter name
-        required = [r for r in schema.get("required") or [] if isinstance(r, str) and params and r in params]
+        required = schema.get("required") if isinstance(schema.get("required"), list) else []
+        required = [r for r in required if isinstance(r, str) and params and r in params]
         out.append({"name": name, "params": params, "required": required})
     return out or None
