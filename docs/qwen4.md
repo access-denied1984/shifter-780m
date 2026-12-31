@@ -86,7 +86,7 @@ also depends on score computation, attention and the rest of the model.
 
 ### Measured performance: EXL3 `4.17bpw` vs `SHI4` (Radeon 780M, quiet machine)
 
-`4.17bpw_h5_ng8` keeps MoE experts at native `4 bpw` EXL3, `lm_head` at native `5 bpw` EXL3, and decodes the `8 bpw` dense/GDN/QSA/HC layers to `int8-channel` at load (~`6.1 s` CPU decode, `~20.87 GiB` resident with 65K MTP shortlist — `~1.5–2.1 GiB` smaller than `SHI4`):
+`4.17bpw_h5_ng8` keeps MoE experts at native `4 bpw` EXL3, `lm_head` at native `5 bpw` EXL3, and decodes the `8 bpw` dense/GDN/QSA/HC layers to `int8-channel` at load (~`4.5 s` CPU decode, `~20.87 GiB` resident with 65K MTP shortlist — `~1.5–2.1 GiB` smaller than `SHI4`):
 
 | Workload | EXL3 `4.17bpw` | `SHI4` GGUF | Notes |
 |---|---:|---:|---|

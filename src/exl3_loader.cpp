@@ -204,12 +204,13 @@ std::vector<float> decode_exl3_matrix(const StStore &st, const std::string &pref
     for (uint32_t n = 0; n < N; ++n) row[n] *= svh[n];
   }
 
-  // Transpose to W_nk[N, K], then right-multiply by H128 along K + scale by suh
+  // Transpose to W_nk[N, K] in 16x16 tiles (row by row, most writes would miss the cache),
+  // then right-multiply by H128 along K + scale by suh
   std::vector<float> Wnk(size_t(N) * K);
-  for (uint32_t k = 0; k < K; ++k) {
-    const float *src = &Wkn[size_t(k) * N];
-    for (uint32_t n = 0; n < N; ++n) Wnk[size_t(n) * K + k] = src[n];
-  }
+  for (uint32_t n0 = 0; n0 < N; n0 += 16u)
+    for (uint32_t k0 = 0; k0 < K; k0 += 16u)
+      for (uint32_t n = n0; n < n0 + 16u; ++n)
+        for (uint32_t k = k0; k < k0 + 16u; ++k) Wnk[size_t(n) * K + k] = Wkn[size_t(k) * N + n];
   for (uint32_t n = 0; n < N; ++n) {
     float *row = &Wnk[size_t(n) * K];
     for (uint32_t k0 = 0; k0 < K; k0 += 128u) fwht_inplace(row + k0, 128u);
