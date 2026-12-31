@@ -44,7 +44,7 @@ KEPT_CHECK_S = 60  # how often a running server looks for files that are too old
 KEPT_FRAGMENT_AGE_S = 600  # incomplete files are deleted after this; until then a server may be at work on them
 STOP_WAIT_S = 5.0  # how long a stop waits for the engine before it kills the worker
 WORKER_ENV = ("ENGINE_", "QWEN4_", "QWEN36_", "EXL3_")  # prefixes of the variables that change what the worker computes
-KEPT_MIN_DISK_MIB = 256  # disk space left free, and room for the recurrent state in the file
+KEPT_MIN_DISK_MIB = 320  # disk space left free, and room for the recurrent state in the .kv and the .state
 KV_GROW_MARGIN_MIB = 256  # headroom kept free when KV grows, on top of SESSION_MIN_FREE_MIB
 KV_SLAB_POSITIONS = 4096  # KV memory is bound in slabs: growth is rounded up to one more slab
 _mem_available = None  # test hook: replaces _mem_available_mib when set
@@ -253,8 +253,9 @@ class Engine:
         self.keep_conversations = keep_conversations if self.cache_dir else "off"
         self.conversations_dir = os.path.join(self.cache_dir, "conversations")
         self.kept_max_age = kept_max_age
-        # Conversations unload() wrote to disk: [{"tokens", "last_used", "kv_path", "file", "meta_path", "crc32"}].
-        # `file` keeps one open that has no name; the last two belong to one that survives the server.
+        # Conversations unload() wrote to disk: [{"tokens", "last_used", "kv_path", "file", "meta_path", "crc32",
+        # "edit"}]. `file` keeps one open that has no name; `meta_path` and `crc32` belong to one that survives the
+        # server. `edit` is None or the state before the last question: {"pos", "path", "file", "crc32"}.
         self.kept = []
         self._spawn()
         if self.kv_row_bytes != 512:
@@ -616,7 +617,7 @@ class Engine:
         found = {}  # path without suffix -> {suffix: mtime}
         with contextlib.suppress(OSError):
             for entry in os.scandir(self.conversations_dir):
-                name = re.fullmatch(r"([0-9a-f]{32})(\.kv|\.kv\.tmp|\.json|\.json\.tmp|\.json\.loading)", entry.name)
+                name = re.fullmatch(r"([0-9a-f]{32})(\.(?:kv|state|json)(?:\.tmp)?|\.json\.loading)", entry.name)
                 with contextlib.suppress(OSError):
                     if name:
                         base = os.path.join(self.conversations_dir, name[1])
@@ -627,12 +628,14 @@ class Engine:
             if meta:
                 whole.append((base, meta))
                 del files[".kv"], files[".json"]
+                if meta.get("edit_pos"):
+                    files.pop(".state", None)
             if files and now - max(files.values()) > KEPT_FRAGMENT_AGE_S:
                 _remove(*(base + suffix for suffix in files))
         whole.sort(key=lambda f: f[1]["updated"], reverse=True)
         kept = [f for f in whole if now - f[1]["updated"] <= self.kept_max_age][:MAX_KEPT]
         for base, _ in (f for f in whole if f not in kept):
-            _remove(base + ".json", base + ".kv")
+            _remove(base + ".json", base + ".kv", base + ".state")
         for rec in [r for r in self.kept if r["meta_path"] and not os.path.exists(r["kv_path"])]:
             self._drop_kept(rec)
         return kept
@@ -642,7 +645,8 @@ class Engine:
         try:
             with open(path) as f:
                 meta = json.load(f)
-            if isinstance(meta["tokens"], list) and isinstance(meta["crc32"], int):
+            numbers = meta["crc32"], meta.get("edit_pos", 0), meta.get("state_crc32", 0)
+            if isinstance(meta["tokens"], list) and all(isinstance(n, int) for n in numbers):
                 return dict(meta, updated=float(meta["updated"]))
         except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
             pass
@@ -651,16 +655,20 @@ class Engine:
     def _write_kept_meta(self, rec):
         _create_private(rec["meta_path"] + ".tmp")
         updated = time.time() - (time.monotonic() - rec["last_used"])
-        self._write_meta(rec["meta_path"], rec["tokens"], updated, self.conversations_fp, rec["crc32"])
+        edit = rec["edit"]
+        self._write_meta(rec["meta_path"], rec["tokens"], updated, self.conversations_fp, crc32=rec["crc32"],
+                         **({"edit_pos": edit["pos"], "state_crc32": edit["crc32"]} if edit else {}))
 
     def _list_kept(self, files):
         """Take over what an earlier server with the same identity left in `files`."""
         for base, meta in files:
             if (meta.get("version") == 1 and meta.get("model_fp") == self.conversations_fp
                     and len(meta["tokens"]) < self.capacity):
+                edit = {"pos": meta["edit_pos"], "path": base + ".state", "file": None,
+                        "crc32": meta.get("state_crc32")} if meta.get("edit_pos") else None
                 self.kept.append({"tokens": meta["tokens"], "kv_path": base + ".kv", "file": None,
                                   "last_used": time.monotonic() - (time.time() - meta["updated"]),
-                                  "meta_path": base + ".json", "crc32": meta["crc32"]})
+                                  "meta_path": base + ".json", "crc32": meta["crc32"], "edit": edit})
         if self.kept:
             sys.stderr.write(f"conversation: found {', '.join(str(len(r['tokens'])) for r in self.kept)} "
                              "tokens of an earlier server\n")
@@ -748,36 +756,67 @@ class Engine:
         return None
 
     def _write_live(self, tokens, last_used):
-        """Write the live KV+state to a file. Return its record for `kept`, or None if the worker refuses.
-        Its name is gone afterwards, so the data goes away with this process, however that ends; only
-        --keep-conversations restart leaves it the name and adds a .json."""
-        slot, survives = self._action_slot(), self.keep_conversations == "restart"
-        base = os.path.join(self.conversations_dir, uuid.uuid4().hex)
-        kv_path, meta_path = base + ".kv", base + ".json"
-        rec = {"tokens": tokens, "last_used": last_used, "kv_path": kv_path, "file": None,
-               "meta_path": None, "crc32": None}
-        complete = False
+        """Write the live KV+state, and the state at its edit point, to files. Return the record for `kept`, or
+        None if the worker refuses."""
+        slot, base = self._action_slot(), os.path.join(self.conversations_dir, uuid.uuid4().hex)
+        saved = (self._call_no_restart(op="snapshot", slot=slot, kv=True).get("ok")
+                 and self._write_slot(slot, base + ".kv"))
+        if not saved:
+            return None
+        rec = {"tokens": tokens, "last_used": last_used, "kv_path": saved["path"], "file": saved["file"],
+               "meta_path": None, "crc32": saved["crc32"], "edit": self._write_edit_point(tokens, base + ".state")}
+        if self.keep_conversations == "restart":
+            rec["meta_path"] = base + ".json"
+            try:
+                self._write_kept_meta(rec)  # last: files without a .json do not count
+            except OSError:
+                self._delete_files(rec)
+                raise
+        return rec
+
+    def _write_edit_point(self, tokens, path):
+        """Write the state before the last question, if there is a checkpoint; return `edit` of the record."""
+        ckpt = self.active.get(ACTIVE_PREU_SLOT, ())
+        if not SESSION_MIN_TOKENS <= len(ckpt) < len(tokens) or tokens[:len(ckpt)] != ckpt:
+            return None
+        error = "the worker refused"
+        try:
+            saved = self._write_slot(ACTIVE_PREU_SLOT, path)
+            if saved:
+                return {"pos": len(ckpt), **saved}
+        except (WorkerInputError, OSError) as e:  # the .kv is complete, keep that
+            error = e
+        except WorkerFailure as e:
+            self.kill_worker()  # the next call fails, and unload() retires it
+            error = e
+        sys.stderr.write(f"conversation: edit point at {len(ckpt)} not saved, {error}\n")
+        return None
+
+    def _write_slot(self, slot, path):
+        """Let the worker write a snapshot to a file. Return its {"path", "file", "crc32"}, or None if it refuses.
+        The name is gone afterwards, so the data goes away with this process, however that ends; only
+        --keep-conversations restart leaves it the name."""
+        survives, complete = self.keep_conversations == "restart", False
         try:
             if survives:
-                _create_private(kv_path + ".tmp")
-            if not (self._call_no_restart(op="snapshot", slot=slot, kv=True).get("ok")
-                    and self._call_no_restart(op="save_snapshot", slot=slot, path=kv_path).get("ok")):
+                _create_private(path + ".tmp")
+            if not self._call_no_restart(op="save_snapshot", slot=slot, path=path).get("ok"):
                 return None
             if survives:
-                rec.update(meta_path=meta_path, crc32=file_crc32(kv_path))
-                self._write_kept_meta(rec)  # last: a .kv without a .json does not count
+                saved = {"path": path, "file": None, "crc32": file_crc32(path)}
                 complete = True
             else:
-                rec["file"] = open(kv_path, "rb")
-                rec["kv_path"] = f"/proc/{os.getpid()}/fd/{rec['file'].fileno()}"
-            return rec
+                file = open(path, "rb")
+                saved = {"path": f"/proc/{os.getpid()}/fd/{file.fileno()}", "file": file, "crc32": None}
+            return saved
         finally:
             if not complete:
                 # The worker writes .tmp first and may die doing so.
-                _remove(kv_path, kv_path + ".tmp", meta_path, meta_path + ".tmp")
+                _remove(path, path + ".tmp")
 
-    def _load_kept(self, rec):
-        """Make a conversation kept on disk live again; return its length (0 on failure)."""
+    def _load_kept(self, rec, pos):
+        """Make a conversation kept on disk live again, up to `pos`: its end or its edit point.
+        Return `pos` (0 on failure)."""
         if self.p is None:
             self._reload()  # may raise: the record then stays for the next request
         n = len(rec["tokens"])
@@ -792,7 +831,11 @@ class Engine:
                 self._begin_load(rec)
             ok = (self.call(op="load_snapshot", slot=slot, path=rec["kv_path"]).get("ok")
                   and self.call(op="restore", slot=slot).get("ok"))
-            stays = ok and rec["meta_path"]  # the next stop may be cut short before it saves
+            if ok and rec["edit"]:
+                self._load_edit_point(rec, rewind=pos < n)
+            # A named file is still needed if the next stop is cut short; one matched by its edit point holds
+            # the end of another conversation.
+            stays = ok and (rec["meta_path"] or pos < n)
         except ServerStopping:
             stays = True  # stop() killed the worker, not this file
             raise
@@ -809,7 +852,23 @@ class Engine:
             return 0
         self._kv_committed = max(self._kv_committed, n)
         sys.stderr.write(f"conversation: loaded {n} tokens ({time.monotonic() - t0:.2f} s)\n")
-        return n
+        return pos if pos == n or ACTIVE_PREU_SLOT in self.active else 0
+
+    def _load_edit_point(self, rec, rewind):
+        """Load the state at the edit point as the checkpoint it was in memory, and go back to it if `rewind`.
+        A file that fails is not tried again."""
+        edit, error = rec["edit"], "the worker refused"
+        try:
+            if rec["meta_path"] and file_crc32(edit["path"]) != edit["crc32"]:
+                raise OSError("the file is damaged")
+            if (self.call(op="load_snapshot", slot=ACTIVE_PREU_SLOT, path=edit["path"]).get("ok")
+                    and (not rewind or self.call(op="restore", slot=ACTIVE_PREU_SLOT).get("ok"))):
+                self.active[ACTIVE_PREU_SLOT] = rec["tokens"][:edit["pos"]]
+                return
+        except OSError as e:
+            error = e
+        sys.stderr.write(f"conversation: loading the edit point at {edit['pos']} failed, {error}\n")
+        self._drop_edit_point(rec)
 
     @staticmethod
     def _begin_load(rec):
@@ -822,6 +881,8 @@ class Engine:
 
     def _end_load(self, rec):
         rec["last_used"] = time.monotonic()
+        if not rec["meta_path"]:
+            return
         try:
             os.rename(rec["meta_path"] + ".loading", rec["meta_path"])
             self._write_kept_meta(rec)
@@ -830,10 +891,22 @@ class Engine:
 
     def _drop_kept(self, rec):
         self.kept.remove(rec)
+        self._delete_files(rec)
+
+    def _delete_files(self, rec):
         if rec["file"]:
             rec["file"].close()
         else:
-            _remove(rec["meta_path"], rec["meta_path"] + ".loading", rec["kv_path"])
+            _remove(*(rec["meta_path"] + suffix for suffix in ("", ".tmp", ".loading")), rec["kv_path"])
+        self._drop_edit_point(rec)
+
+    @staticmethod
+    def _drop_edit_point(rec):
+        edit, rec["edit"] = rec["edit"], None
+        if edit and edit["file"]:
+            edit["file"].close()
+        elif edit:
+            _remove(edit["path"])
 
     # --- POST /slots/:id_slot actions (llama.cpp-compatible save/restore/erase) ---
     #
@@ -1095,12 +1168,11 @@ class Engine:
                 return slot
         return min(self.pinned, key=lambda s: self.pinned[s]["last_used"])
 
-    def _write_meta(self, meta_path, tokens, updated, model_fp=None, crc32=None):
+    def _write_meta(self, meta_path, tokens, updated, model_fp=None, **extra):
         tmp = meta_path + ".tmp"
         with open(tmp, "w") as f:
             json.dump({"version": 1, "model_fp": model_fp or self.model_fp, "pos": len(tokens),
-                       "tokens": tokens, "updated": updated,
-                       **({} if crc32 is None else {"crc32": crc32})}, f)
+                       "tokens": tokens, "updated": updated, **extra}, f)
         os.replace(tmp, meta_path)
 
     def _prune_disk_cache(self):
@@ -1422,9 +1494,10 @@ class Engine:
                 if 0 < n < len(prompt) and n > best_len and prompt[:n] == toks:
                     best_len, best_pri, best_kind, best_ref = n, 2, kind, i
         for rec in self.kept:
-            n = len(rec["tokens"])
-            if best_len < n < len(prompt) and prompt[:n] == rec["tokens"]:
-                best_len, best_pri, best_kind, best_ref = n, 1, "kept", rec
+            # Loading a whole conversation for its edit point has to save more than a few tokens.
+            for n, gain in ((len(rec["tokens"]), 0), (rec["edit"]["pos"] if rec["edit"] else 0, SESSION_MIN_TOKENS)):
+                if best_len + gain < n < len(prompt) and prompt[:n] == rec["tokens"][:n]:
+                    best_len, best_pri, best_kind, best_ref = n, 1, "kept", rec
 
         if best_kind != "live":
             self._park_live(prompt, keep=best_ref if best_kind.startswith("session") else None)
@@ -1438,7 +1511,7 @@ class Engine:
                 self.last_cache = "miss"
         elif best_kind == "kept":
             self.active = {}
-            done = self._load_kept(best_ref)
+            done = self._load_kept(best_ref, best_len)
             if done:
                 self.last_cache = f"file@{done}"
                 # The file may be gone: keep a point to rewind to after a preempted prefill or an edited reply.

@@ -77,8 +77,27 @@ def die():
     raise BrokenPipeError
 
 
+def on_the_second(hook):
+    """A hook for the second call of an op: a conversation is saved and loaded as its .kv, then its .state."""
+    calls = itertools.count(1)
+    return lambda: hook() if next(calls) == 2 else None
+
+
 def convo(tag, n=20):
     return [tag * 1000 + i for i in range(n)]
+
+
+QUESTION = 70  # where the last question of CHAT starts
+CHAT = convo(1, 90)
+
+
+def edited(tag):
+    """CHAT with another last question."""
+    return CHAT[:QUESTION] + [tag] * 15
+
+
+def open_files(engine):
+    return [part["file"] for rec in engine.kept for part in (rec, rec["edit"]) if part and part["file"]]
 
 
 class KeepTestCase(idle.UnloadTestCase):
@@ -97,12 +116,12 @@ class KeepTestCase(idle.UnloadTestCase):
 
     @staticmethod
     def close_files(engine):
-        for rec in engine.kept:
-            rec["file"].close()
+        for file in open_files(engine):
+            file.close()
 
-    def ask(self, engine, prompt):
-        """Answer `prompt` (two reply tokens) and return the cache label."""
-        engine.prepare(prompt, split=len(prompt) - 1)
+    def ask(self, engine, prompt, question=None):
+        """Answer `prompt` (two reply tokens) and return the cache label. Its last question starts at `question`."""
+        engine.prepare(prompt, split=len(prompt) - 1, preuser_split=question)
         self.assert_holds(engine, prompt)
         list(engine.generate(5, {}))
         engine.last_used = time.monotonic()  # as Model.run() does
@@ -133,7 +152,7 @@ class KeepTestCase(idle.UnloadTestCase):
 
     def assert_nothing_left(self, engine):
         self.assertEqual(os.listdir(self.saves) if os.path.exists(self.saves) else [], [])
-        self.assertEqual(self.open_saves(), len(engine.kept))
+        self.assertEqual(self.open_saves(), len(open_files(engine)))
 
     def kept(self, engine):
         return [r["tokens"] for r in engine.kept]
@@ -592,6 +611,139 @@ class TestLoad(KeepTestCase):
         self.assertEqual(self.ask(engine, convo(1) + [9]), "file@19")
 
 
+class TestEditPoint(KeepTestCase):
+    def unloaded(self, *workers, on=None, **kwargs):
+        """An engine that was unloaded with CHAT live."""
+        engine = self.make_engine(KvWorker(on=on), *workers, **kwargs)
+        self.ask(engine, CHAT, QUESTION)
+        self.assertTrue(engine.unload())
+        self.assertEqual(self.kept(engine), [CHAT[:-1]])
+        return engine
+
+    def test_the_last_question_is_edited(self):
+        engine = self.unloaded(KvWorker(), KvWorker())
+        self.assertEqual(self.ask(engine, edited(7), QUESTION), "file@70")
+        self.assertEqual(self.ask(engine, edited(8), QUESTION), "snap@70")
+        self.assertTrue(engine.unload())
+        self.assertEqual(self.ask(engine, edited(9), QUESTION), "file@70")
+
+    def test_the_first_version_is_still_there_after_an_edit(self):
+        engine = self.unloaded(KvWorker(), KvWorker())
+        self.assertEqual(self.ask(engine, edited(7), QUESTION), "file@70")
+        self.assertTrue(engine.unload())
+        self.assertEqual(self.ask(engine, CHAT + [9]), "file@89")
+        self.assertEqual(self.kept(engine), [edited(7)[:-1]])
+
+    def test_a_pin_of_nearly_the_same_length_wins(self):
+        for pin, label in ((QUESTION - MIN_TOKENS, "pinned"), (QUESTION - MIN_TOKENS - 1, "file@70")):
+            with self.subTest(pin=pin):
+                engine = self.unloaded(KvWorker())
+                engine.call(op="reset")
+                engine.call(op="feed", ids=CHAT[:pin])
+                engine.call(op="snapshot", slot=0, kv=True)
+                engine.pinned = {0: {"tokens": CHAT[:pin], "key": "k", "last_used": 0.0}}
+                self.assertTrue(self.ask(engine, edited(7)).startswith(label))
+
+    def test_the_next_question_and_then_an_edit(self):
+        for question, label in ((None, "snap@70"), (92, "snap@92")):
+            with self.subTest(question=question):
+                engine = self.unloaded(KvWorker())
+                longer = CHAT + [8, 8, 9, 9]
+                self.assertEqual(self.ask(engine, longer, question), "file@89")
+                self.assertEqual(self.ask(engine, (longer[:92] if question else CHAT[:70]) + [7] * 5), label)
+
+    def test_after_tool_rounds(self):
+        engine = self.make_engine(KvWorker(), KvWorker())
+        self.ask(engine, CHAT, QUESTION)
+        self.ask(engine, CHAT + [1, 1] + [5] * 20, QUESTION)
+        self.assertTrue(engine.unload())
+        self.assertEqual(self.ask(engine, edited(7), QUESTION), "file@70")
+
+    def test_a_preempted_prefill_goes_back_to_it(self):
+        engine = self.unloaded(KvWorker(), preempt=True, preempt_chunk=4)
+        with self.assertRaises(serve_engine.Preempted):
+            engine.prepare(edited(7), preempted=lambda: True)
+        self.assertEqual(engine.p.seq, CHAT[:QUESTION])
+        self.assertEqual(self.ask(engine, edited(8)), "live@70")
+
+    def test_the_whole_conversation_wins_over_the_edit_point_of_another(self):
+        engine = self.unloaded(KvWorker(), KvWorker())
+        self.ask(engine, edited(7), QUESTION)
+        self.assertTrue(engine.unload())
+        self.assertEqual(self.ask(engine, edited(7) + [9]), "file@84")
+
+    def test_only_a_checkpoint_worth_it_is_saved(self):
+        for name, change in (
+                ("another history", lambda engine: engine.active.update({serve_engine.ACTIVE_PREU_SLOT: convo(2, 70)})),
+                ("the end", lambda engine: engine.active.update({serve_engine.ACTIVE_PREU_SLOT: CHAT[:-1]})),
+                ("short", lambda engine: self.patch(serve_engine, "SESSION_MIN_TOKENS", QUESTION + 1))):
+            with self.subTest(name):
+                engine = self.make_engine(KvWorker())
+                self.ask(engine, CHAT, QUESTION)
+                change(engine)
+                self.assertTrue(engine.unload())
+                self.assertEqual((self.kept(engine), engine.kept[0]["edit"]), ([CHAT[:-1]], None))
+
+    def test_a_parked_conversation_has_none(self):
+        engine = self.make_engine(KvWorker(), session_slots=1)
+        self.ask(engine, convo(2, 90), QUESTION)
+        self.ask(engine, CHAT, QUESTION)
+        self.assertTrue(engine.unload())
+        self.assertEqual([rec["edit"] and rec["edit"]["pos"] for rec in engine.kept], [QUESTION, None])
+
+    def test_a_save_that_fails_keeps_the_conversation(self):
+        def die_in_the_file():
+            self.saving.dies_in_save = True
+
+        for hook in (refuse, die, die_in_the_file):
+            with self.subTest(hook.__name__):
+                self.saving = KvWorker(on={"save_snapshot": on_the_second(hook)})
+                engine = self.make_engine(self.saving, KvWorker())
+                self.ask(engine, CHAT, QUESTION)
+                self.assertTrue(engine.unload())
+                self.assertEqual(self.saving.ops.count("save_snapshot"), 2)
+                self.assertIsNone(engine.kept[0]["edit"])
+                self.assert_nothing_left(engine)
+                self.assertEqual(self.ask(engine, CHAT + [9]), "file@89")
+
+    def test_a_worker_that_reports_a_failure_is_not_used_again(self):
+        def fail():
+            engine.fg_waiting = 1  # a request arrives, so the unload stops after this save
+            return {"error": "device lost"}
+
+        engine = self.make_engine(KvWorker(on={"save_snapshot": on_the_second(fail)}), KvWorker())
+        self.ask(engine, CHAT, QUESTION)
+        engine.unload()
+        engine.fg_waiting = 0
+        self.assertEqual(self.ask(engine, CHAT + [9]), "file@89")
+        self.assertEqual(self.spawns(), 2)
+
+    def test_a_state_that_does_not_load(self):
+        out_of_memory = {"error": "out of GPU memory allocating snapshot"}
+        for hook in (refuse, lambda: out_of_memory):
+            for prompt, label in ((CHAT + [9], "file@89"), (edited(7), "miss")):
+                with self.subTest(hook=hook(), label=label):
+                    engine = self.unloaded(KvWorker(on={"load_snapshot": on_the_second(hook)}))
+                    self.assertEqual(self.ask(engine, prompt), label)
+                    self.assertNotIn(serve_engine.ACTIVE_PREU_SLOT, engine.active)
+                    # The conversation itself did load. It stays if this was an edit, and is used up otherwise.
+                    self.assertEqual([rec["edit"] for rec in engine.kept], [None] * (label == "miss"))
+                    self.assertEqual(self.ask(engine, edited(8)), "miss")
+                    self.close_files(engine)
+
+    def test_a_state_that_does_not_restore(self):
+        engine = self.unloaded(KvWorker(on={"restore": on_the_second(refuse)}))
+        self.assertEqual(self.ask(engine, edited(7)), "miss")
+        self.assertNotIn(serve_engine.ACTIVE_PREU_SLOT, engine.active)
+
+    def test_a_worker_that_dies_loading_it(self):
+        engine = self.unloaded(KvWorker(on={"load_snapshot": on_the_second(die)}), KvWorker())
+        with self.assertRaises(serve_engine.WorkerFailure):
+            engine.prepare(edited(7))
+        self.assertEqual((engine.kept, self.open_saves()), ([], 0))
+        self.assertEqual(self.ask(engine, edited(7)), "miss")
+
+
 class TestDiskPin(KeepTestCase):
     def test_one_that_runs_out_of_memory_does_not_leave_its_slot_in_use(self):
         worker = KvWorker()
@@ -689,22 +841,26 @@ class TestRandom(KeepTestCase):
     def run_random(self, rng, labels):
         engine = self.make_engine(KvWorker(), session_slots=rng.randrange(3))
         self.popen.side_effect = lambda *args, **kwargs: KvWorker()
-        convos = [convo(tag, rng.choice((4, 20, 30))) for tag in range(1, 7)]
+        convos = [convo(tag, rng.choice((4, 30, 90))) for tag in range(1, 7)]
         for _ in range(60):
             action = rng.random()
             if action < 0.6:
                 i = rng.randrange(len(convos))
-                labels.add(self.ask(engine, convos[i]).split("@")[0])
+                question = max(0, len(convos[i]) - rng.randrange(2, 5))
+                before = convos[i][:question]
+                labels.add(self.ask(engine, convos[i], question).split("@")[0])
                 reply = [1, 1] if rng.random() < 0.7 else [8] * 3
                 convos[i] = convos[i] + reply + [9]
-                if rng.random() < 0.1:
+                if rng.random() < 0.2:
+                    convos[i] = before + [7, 6, 7]
+                elif rng.random() < 0.1:
                     convos[i] = convos[i][:rng.randrange(3, len(convos[i]))] + [7]
             elif action < 0.7:
                 list(engine.run_ephemeral([5, 6, 7], 3, {}))
             else:
                 self.random_unload(engine, rng)
             self.assertLessEqual(len(engine.kept), serve_engine.MAX_KEPT)
-            self.assertEqual(self.open_saves(), len(engine.kept))
+            self.assertEqual(self.open_saves(), len(open_files(engine)))
         self.close_files(engine)
 
     def random_unload(self, engine, rng):

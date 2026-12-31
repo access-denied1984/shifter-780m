@@ -75,6 +75,10 @@ class FakeWorker:
         if not self.eof or self.ignores_eof:
             self.terminated = True
 
+    def kill(self):
+        self.terminated = True
+        self.write = self.stdin.write = lambda data: self.out.clear()  # no more replies
+
     def wait(self, timeout=None):
         if not self.terminated and (self.ignores_eof or not self.eof):
             raise subprocess.TimeoutExpired("engine", timeout)

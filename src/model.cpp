@@ -1365,13 +1365,13 @@ constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '1'};
 } // namespace
 
 bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
-  if (slot >= snapshots_.size() || !snapshots_[slot].valid || !snapshots_[slot].hasKv ||
-      snapshots_[slot].pos == 0 || snapshots_[slot].mropeActive)
+  if (slot >= snapshots_.size() || !snapshots_[slot].valid || snapshots_[slot].pos == 0 ||
+      snapshots_[slot].mropeActive)
     return false;
   auto &sn = snapshots_[slot];
   const uint32_t nSlices = kv_slice_count();
-  const uint64_t kvBytes = uint64_t(nSlices) * sn.pos * kvElemBytes_;
-  if (sn.kv.size() != kv_bank_count())
+  const uint64_t kvBytes = sn.hasKv ? uint64_t(nSlices) * sn.pos * kvElemBytes_ : 0ull;
+  if (sn.hasKv && sn.kv.size() != kv_bank_count())
     return false;
 
   std::error_code ec;
@@ -1409,7 +1409,7 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
   // Serialize consecutive layer ranges without per-bank padding. The
   // snapshot stays compatible with a different context capacity on load.
   bool written = write_buf(sn.state, state_.size);
-  for (uint32_t bank = 0; written && bank < kv_bank_count(); ++bank) {
+  for (uint32_t bank = 0; written && sn.hasKv && bank < kv_bank_count(); ++bank) {
     const uint64_t bytes = uint64_t(kv_bank_slices(bank)) * sn.pos * kvElemBytes_;
     written = sn.kv[bank].size >= bytes && write_buf(sn.kv[bank], bytes);
   }
@@ -1418,7 +1418,7 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
     std::filesystem::remove(tmp, ec);
     return false;
   }
-  if (dspark_) {
+  if (sn.hasKv && dspark_) {
     uint64_t dsBytes = dspark_->kv_snapshot_bytes(sn.pos);
     if (sn.dsparkKv.size < dsBytes || !write_buf(sn.dsparkKv, dsBytes)) {
       out.close();
@@ -1429,8 +1429,9 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
   if (isQwen4_ && qsaLayers_ > 0) {
     uint64_t rawBytes = uint64_t(qsaLayers_) * sn.pos * 256u;
     uint64_t poolBytes = uint64_t(qsaLayers_) * (sn.pos / 4u) * 256u;
-    if (sn.qsaRawK.size < rawBytes || !write_buf(sn.qsaRawK, rawBytes) ||
-        (poolBytes > 0 && (sn.qsaPooledK.size < poolBytes || !write_buf(sn.qsaPooledK, poolBytes)))) {
+    if (sn.hasKv &&
+        (sn.qsaRawK.size < rawBytes || !write_buf(sn.qsaRawK, rawBytes) ||
+         (poolBytes > 0 && (sn.qsaPooledK.size < poolBytes || !write_buf(sn.qsaPooledK, poolBytes))))) {
       out.close();
       std::filesystem::remove(tmp, ec);
       return false;
@@ -1475,13 +1476,14 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
                                       : ((mtpEnabled_ && !isInkling_)
                                              ? (isQwen4_ ? (c.hcCount * c.hidden) : c.hidden)
                                              : 0u);
-  const uint64_t dsBytes = dspark_ ? dspark_->kv_snapshot_bytes(hdr.pos) : 0ull;
-  const uint64_t qsaRawBytes = (isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * hdr.pos * 256u) : 0ull;
-  const uint64_t qsaPoolBytes = (isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * (hdr.pos / 4u) * 256u) : 0ull;
+  const bool hasKv = hdr.kvBytes != 0; // false: only the state, to restore over the KV of a longer snapshot
+  const uint64_t dsBytes = (hasKv && dspark_) ? dspark_->kv_snapshot_bytes(hdr.pos) : 0ull;
+  const uint64_t qsaRawBytes = (hasKv && isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * hdr.pos * 256u) : 0ull;
+  const uint64_t qsaPoolBytes = (hasKv && isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * (hdr.pos / 4u) * 256u) : 0ull;
   const uint64_t pleRingBytes = (isQwen4_ && qsaLayers_ > 0) ? sizeof(int32_t) * 2u : 0ull;
   if (hdr.modelSize != ck_.file_size() || hdr.stateBytes != state_.size ||
       hdr.nSlices != nSlices || hdr.pos == 0 || hdr.pos >= opt_.capacity ||
-      hdr.kvBytes != uint64_t(nSlices) * hdr.pos * kvElemBytes_ ||
+      (hasKv && hdr.kvBytes != uint64_t(nSlices) * hdr.pos * kvElemBytes_) ||
       (hdr.logitsCount != 0 && hdr.logitsCount != c.vocab) ||
       hdr.hiddenCount != needHidden)
     return false;
@@ -1499,7 +1501,8 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   sn.valid = false; // Growing or filling a later bank can fail after earlier banks changed.
   if (!sn.state.buffer)
     sn.state = gpu_.alloc(state_.size, "snapshot");
-  reserve_snapshot_kv(sn.kv, hdr.pos);
+  if (hasKv)
+    reserve_snapshot_kv(sn.kv, hdr.pos);
   if (dsBytes > 0 && sn.dsparkKv.size < dsBytes) {
     gpu_.free(sn.dsparkKv);
     sn.dsparkKv = gpu_.alloc(dsBytes, "snapshot dspark kv");
@@ -1527,7 +1530,7 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   };
   if (!read_buf(sn.state, hdr.stateBytes))
     return false;
-  for (uint32_t bank = 0; bank < kv_bank_count(); ++bank)
+  for (uint32_t bank = 0; hasKv && bank < kv_bank_count(); ++bank)
     if (!read_buf(sn.kv[bank], uint64_t(kv_bank_slices(bank)) * hdr.pos * kvElemBytes_))
       return false;
   if (dsBytes > 0 && !read_buf(sn.dsparkKv, dsBytes))
@@ -1555,7 +1558,10 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
       return false;
   }
   sn.pos = hdr.pos;
-  sn.hasKv = true;
+  sn.hasKv = hasKv;
+  sn.mropeActive = false; // the slot may have held a conversation with images
+  sn.ropeDelta = 0;
+  sn.ropeCoords.clear();
   sn.logits = std::move(logits);
   sn.lastHidden = std::move(lastHidden);
   sn.valid = true;

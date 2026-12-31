@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Worker process for test_restart_conversations: speaks the protocol of src/serve.cpp, its state is the token
-sequence. Signals act on it as on the C++ worker.
+sequence, its KV one token per position. A state-only restore is refused when the KV below it holds other
+tokens. Signals act on it as on the C++ worker.
 
 FAKE_LOG is the file it appends one line per op to. FAKE_SLEEP is a JSON object: op -> seconds it takes;
 "hello" is the loading of the model, and a save has written its .tmp when it sleeps. FAKE_REPLY is the
@@ -31,7 +32,7 @@ def main():
     log("start")
     time.sleep(SLEEP.get("hello", 0))
     say({"ready": True, "capacity": 8192, "vocab": 16, "spec_k": 0, "vision": False, "caps": {"force_token": True}})
-    seq, snaps, left = [], {}, 0
+    seq, kv, snaps, left = [], [], {}, 0
     for line in sys.stdin:
         req = json.loads(line)
         op, slot, reply = req["op"], req.get("slot"), {"ok": True}
@@ -49,9 +50,12 @@ def main():
             reply = {"tok": 1, "consumed": True} if left >= 0 else {"tok": EOS, "consumed": False}
             seq += [1] * reply["consumed"]
         elif op == "snapshot":
-            snaps[slot] = list(seq)
+            snaps[slot] = (list(seq), kv[:len(seq)] if req["kv"] else None)
         elif op == "restore":
-            seq = list(snaps[slot])
+            state, saved_kv = snaps[slot]
+            kv = list(saved_kv or kv)
+            reply["ok"] = kv[:len(state)] == state
+            seq = list(state) if reply["ok"] else seq
         elif op == "save_snapshot":
             with open(req["path"] + ".tmp", "w") as f:
                 json.dump(snaps[slot], f)
@@ -60,6 +64,8 @@ def main():
         elif op == "load_snapshot":
             with open(req["path"]) as f:
                 snaps[slot] = json.load(f)
+        if op in ("feed", "next"):
+            kv[:len(seq)] = seq
         say(reply)
     log("eof")
 

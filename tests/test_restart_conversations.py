@@ -31,7 +31,8 @@ import shifter_serve.app as serve_app  # noqa: E402
 import shifter_serve.engine as serve_engine  # noqa: E402
 from shifter_serve.metrics import Metrics  # noqa: E402
 import test_idle_unload as idle  # noqa: E402
-from test_keep_conversations import KeepTestCase, KvWorker, convo, die, refuse  # noqa: E402
+from test_keep_conversations import (  # noqa: E402
+    CHAT, QUESTION, KeepTestCase, KvWorker, convo, die, edited, on_the_second, refuse)
 
 DAY = 86400
 
@@ -54,12 +55,6 @@ class RestartTestCase(KeepTestCase):
         kwargs.setdefault("keep_conversations", "restart")
         return super().make_engine(*(workers or (Worker(),)), **kwargs)
 
-    @staticmethod
-    def close_files(engine):
-        for rec in engine.kept:
-            if rec["file"]:
-                rec["file"].close()
-
     def stopped(self, *prompts, **kwargs):
         """Answer `prompts` in a server and stop it."""
         engine = self.make_engine(session_slots=5, **kwargs)
@@ -81,15 +76,15 @@ class RestartTestCase(KeepTestCase):
                 metas.append(json.load(f))
         return [m["tokens"] for m in sorted(metas, key=lambda m: -m["updated"])]
 
-    def write(self, i, age=0.0, tokens=None, identity="other"):
-        """A conversation as a server left it `age` seconds ago."""
+    def write(self, i, age=0.0, tokens=None, identity="other", **extra):
+        """A conversation as a server left it `age` seconds ago; `extra` goes into its .json."""
         os.makedirs(self.saves, exist_ok=True)
         base = os.path.join(self.saves, "%032x" % i)
         with open(base + ".kv", "wb"):
             pass
         with open(base + ".json", "w") as f:
             json.dump({"version": 1, "model_fp": identity, "tokens": tokens or convo(i),
-                       "updated": time.time() - age, "crc32": 0}, f)
+                       "updated": time.time() - age, "crc32": 0, **extra}, f)
         return base
 
     def make_old(self, *paths, age=601):
@@ -144,7 +139,7 @@ class TestSaved(RestartTestCase):
         self.assertAlmostEqual(engine.kept[0]["last_used"], time.monotonic() - 3 * DAY, delta=5)
 
     def test_a_save_that_fails_leaves_no_files(self):
-        def disk_full(*args):
+        def disk_full(*args, **kwargs):
             raise OSError("disk full")
 
         for name, on, write_meta in (("refused", {"save_snapshot": refuse}, None), ("worker died", {"save_snapshot": die}, None),
@@ -424,6 +419,119 @@ class TestLoaded(RestartTestCase):
         self.assertEqual(self.files(), [])
 
 
+class TestEditPoint(RestartTestCase):
+    def setUp(self):
+        super().setUp()
+        engine = self.make_engine()
+        self.ask(engine, CHAT, QUESTION)
+        engine.stop()
+        self.suffixes = [".json", ".kv", ".state"]
+        self.assertEqual([os.path.splitext(p)[1] for p in self.files()], self.suffixes)
+
+    def meta(self):
+        with open(self.files(".json")[0]) as f:
+            return json.load(f)
+
+    def test_the_last_question_is_edited(self):
+        files, engine = self.files(), self.make_engine()
+        self.assertEqual(self.ask(engine, edited(7), QUESTION), "file@70")
+        self.assertEqual((self.files(), self.kept(engine)), (files, [CHAT[:-1]]))
+        engine.stop()
+        self.assertEqual(self.on_disk(), [edited(7)[:-1], CHAT[:-1]])
+        self.assertEqual(len(self.files(".state")), 2)
+        engine = self.make_engine()
+        self.assertEqual(self.ask(engine, CHAT + [9]), "file@89")
+        self.assertEqual(self.ask(engine, edited(8)), "snap@70")
+
+    def test_the_next_question_replaces_all_files(self):
+        old, engine = self.files(), self.make_engine()
+        self.assertEqual(self.ask(engine, CHAT + [8, 8, 9, 9], 92), "file@89")
+        self.assertEqual(self.files(), old)
+        engine.stop()
+        self.assertEqual(len(self.files()), 3)
+        self.assertFalse(set(old) & set(self.files()))
+        self.assertEqual(self.ask(self.make_engine(), CHAT + [8, 8, 7]), "file@92")
+
+    def test_the_json_and_the_mode(self):
+        meta, state = self.meta(), self.files(".state")[0]
+        with open(state, "rb") as f:
+            self.assertEqual(meta["state_crc32"], zlib.crc32(f.read()))
+        self.assertEqual((meta["version"], meta["edit_pos"]), (1, QUESTION))
+        self.assertEqual(stat.S_IMODE(os.stat(state).st_mode), 0o600)
+
+    def test_a_json_without_it(self):
+        """As an older server writes it when it has used the conversation; the .state is then a fragment."""
+        meta = {k: v for k, v in self.meta().items() if k not in ("edit_pos", "state_crc32")}
+        with open(self.files(".json")[0], "w") as f:
+            json.dump(meta, f)
+        self.make_old(*self.files())
+        engine = self.make_engine()
+        self.assertEqual([os.path.splitext(p)[1] for p in self.files()], [".json", ".kv"])
+        self.assertEqual(self.ask(engine, CHAT + [9]), "file@89")
+        self.assertEqual(self.ask(engine, edited(7)), "miss")
+
+    def test_a_damaged_json(self):
+        good = self.meta()
+        for key, value in (("edit_pos", "x"), ("state_crc32", [])):
+            with self.subTest(key):
+                with open(self.files(".json")[0], "w") as f:
+                    json.dump({**good, key: value}, f)
+                self.assertEqual(self.make_engine().kept, [])
+
+    def damage(self):
+        with open(self.files(".state")[0], "a") as f:
+            f.write(" ")
+
+    def test_a_damaged_or_missing_state(self):
+        for change in (self.damage, lambda: os.remove(self.files(".state")[0])):
+            for prompt, label in ((CHAT + [9], "file@89"), (edited(7), "miss")):
+                with self.subTest(change=change, label=label):
+                    for path in self.files():
+                        os.remove(path)
+                    self.setUp()
+                    change()
+                    worker = Worker()
+                    engine = self.make_engine(worker)
+                    self.assertEqual(self.ask(engine, prompt), label)
+                    self.assertEqual(worker.ops.count("load_snapshot"), 1)
+                    # The conversation stays, without its edit point.
+                    self.assertEqual((self.files(".state"), len(self.files())), ([], 2))
+                    self.assertNotIn("edit_pos", self.meta())
+                    self.assertEqual(self.ask(self.make_engine(), CHAT + [9]), "file@89")
+
+    def test_a_state_that_kills_the_worker(self):
+        engine = self.make_engine(Worker(on={"load_snapshot": on_the_second(die)}), Worker())
+        with self.assertRaises(serve_engine.WorkerFailure):
+            engine.prepare(edited(7))
+        self.assertEqual((engine.kept, self.files()), ([], []))
+        self.assertEqual(self.ask(engine, edited(7)), "miss")
+
+    def test_a_save_that_fails(self):
+        def disk_full(*args, **kwargs):
+            raise OSError("disk full")
+
+        for name, hook, suffixes in (("refused", refuse, [".json", ".kv"]), ("worker died", die, [".json", ".kv"]),
+                                     ("no .json", None, [])):
+            with self.subTest(name):
+                for path in self.files():
+                    os.remove(path)
+                engine = self.make_engine(Worker(on={"save_snapshot": on_the_second(hook)} if hook else {}))
+                if not hook:
+                    engine._write_meta = disk_full
+                self.ask(engine, CHAT, QUESTION)
+                engine.stop()
+                self.assertEqual([os.path.splitext(p)[1] for p in self.files()], suffixes)
+
+    def test_erase_and_age_delete_it(self):
+        engine = self.make_engine()
+        self.ask(engine, edited(7), QUESTION)
+        engine.erase_slot_state()  # the live one has no files: all go
+        self.assertEqual(self.files(), [])
+        self.setUp()
+        engine = self.make_engine(kept_max_age=0.0)
+        self.assertEqual((engine.kept, self.files()), ([], []))
+
+
 class TestSweep(RestartTestCase):
     def test_at_start_in_every_mode(self):
         for mode in ("off", "unload", "restart"):
@@ -482,7 +590,8 @@ class TestSweep(RestartTestCase):
         cut = self.write(2)
         with open(cut + ".json", "w") as f:  # a power loss
             f.write('{"version": 1, "tok')
-        names = ["%032x%s" % (i, s) for i, s in enumerate((".kv", ".kv.tmp", ".json", ".json.tmp", ".json.loading"), 16)]
+        names = ["%032x%s" % (i, s) for i, s in enumerate((
+            ".kv", ".kv.tmp", ".state", ".state.tmp", ".json", ".json.tmp", ".json.loading"), 16)]
         foreign = ["mine.kv", "%032x.txt" % 1, "%031x.kv" % 1, "%032X.kv" % 0xABC]
         for name in names + foreign + [os.path.basename(whole) + ".json.tmp"]:
             with open(os.path.join(self.saves, name), "w"):
@@ -511,14 +620,18 @@ class TestRandom(RestartTestCase):
             return engine
 
         engine = start()
-        convos = [convo(tag, rng.choice((4, 20, 30))) for tag in range(1, 7)]
+        convos = [convo(tag, rng.choice((4, 30, 90))) for tag in range(1, 7)]
         for _ in range(40):
             action = rng.random()
             if action < 0.6:
                 i = rng.randrange(len(convos))
-                labels.add(self.ask(engine, convos[i]).split("@")[0])
+                question = max(0, len(convos[i]) - rng.randrange(2, 5))
+                before = convos[i][:question]
+                labels.add(self.ask(engine, convos[i], question).split("@")[0])
                 convos[i] = convos[i] + rng.choice(([1, 1], [8] * 3)) + [9]
-                if rng.random() < 0.2:  # an edited history
+                if rng.random() < 0.2:  # an edited question
+                    convos[i] = before + [7, 6, 7]
+                elif rng.random() < 0.2:  # an edited history
                     convos[i] = convos[i][:rng.randrange(3, len(convos[i]))] + [7]
             elif action < 0.8:
                 engine.unload()
@@ -733,7 +846,7 @@ class Server:
 
 
 class TestProcesses(unittest.TestCase):
-    A, B = "a " * 2100, "b " * 2100  # one token per word
+    A, B = "a " * 2100, "b " * 2100  # one token per word, and two before each message
 
     @classmethod
     def setUpClass(cls):
@@ -741,7 +854,7 @@ class TestProcesses(unittest.TestCase):
         words = ["?", "x", "a", "b", "go", "more"]
         cls.tokenizer = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="?"))
         cls.tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
-        cls.tokenizer.add_special_tokens(["<|im_end|>"])  # a real tokenizer has control tokens
+        cls.tokenizer.add_special_tokens(["<|im_start|>", "<|im_end|>"])  # a real tokenizer has control tokens
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -750,7 +863,8 @@ class TestProcesses(unittest.TestCase):
         model = os.path.join(self.dir, "model")
         os.mkdir(model)
         self.tokenizer.save(os.path.join(model, "tokenizer.json"))
-        template = "{% for m in messages %}{{ m.content }} {% endfor %}{% if add_generation_prompt %}go{% endif %}"
+        template = ("{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }} {% endfor %}"
+                    "{% if add_generation_prompt %}go{% endif %}")
         for name, text in (("config.json", '{"model_type": "qwen4"}'), ("chat_template.jinja", template)):
             with open(os.path.join(model, name), "w") as f:
                 f.write(text)
@@ -759,11 +873,11 @@ class TestProcesses(unittest.TestCase):
         return glob.glob(os.path.join(self.dir, "cache", "conversations", "*" + suffix))
 
     def saved(self):
-        """First token of every conversation on disk."""
+        """First word of every conversation on disk."""
         tokens = []
         for path in self.files(".json"):
             with open(path) as f:
-                tokens.append(json.load(f)["tokens"][0])
+                tokens.append(json.load(f)["tokens"][2])
         return sorted(tokens)
 
     def test_sigterm_twice_to_the_group_then_a_second_server_and_ctrl_c(self):
@@ -778,12 +892,20 @@ class TestProcesses(unittest.TestCase):
 
         server = Server(self)
         self.assertNotIn("load_snapshot", server.ops())
-        self.assertEqual(server.cached(self.A, "more"), 2100)
+        self.assertEqual(server.cached(self.A, "more"), 2102)
         server.signal(signal.SIGINT)
         self.assertEqual(server.wait(), 0)
         self.assertEqual((len(self.files(".json")), len(self.files(".kv"))), (1, 1))
 
-        self.assertEqual(Server(self).cached(self.A, "more", "more"), 2101)
+        self.assertEqual(Server(self).cached(self.A, "more", "more"), 2105)
+
+    def test_the_last_question_is_edited_after_a_restart(self):
+        server = Server(self)
+        self.assertEqual(server.cached(self.A, "more"), 0)
+        server.signal(signal.SIGTERM)
+        self.assertEqual(server.wait(), 0)
+        self.assertEqual(len(self.files(".state")), 1)
+        self.assertEqual(Server(self).cached(self.A, "b"), 2102)
 
     def test_a_stream_is_open_and_a_request_queued(self):
         server, answers = Server(self, reply=1000, next=0.02), {}
@@ -807,7 +929,7 @@ class TestProcesses(unittest.TestCase):
         status, text = answers["B"]
         self.assertEqual((status, json.loads(text)["error"]["type"]), (503, "unavailable_error"))
         self.assertEqual(self.saved(), [2])
-        self.assertEqual(Server(self).cached(self.A, "more"), 2100)
+        self.assertEqual(Server(self).cached(self.A, "more"), 2102)
 
     def test_while_the_model_loads(self):
         server = Server(self, ready=False, hello=30)
@@ -828,7 +950,7 @@ class TestProcesses(unittest.TestCase):
         server.signal(signal.SIGKILL)
         self.assertEqual(server.wait(), -signal.SIGKILL)
         server = Server(self)
-        self.assertEqual(server.cached(self.A, "more"), 2100)
+        self.assertEqual(server.cached(self.A, "more"), 2102)
         self.assertEqual(server.cached(self.B, "more"), 0)
 
     def test_a_later_ctrl_c_gives_up(self):

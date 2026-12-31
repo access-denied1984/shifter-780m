@@ -65,9 +65,13 @@ def main():
         for start, stop in ((0, 8192), (8192, 12288), (12288, 12291)):
             result = run("feed", ids=ids[start:stop])
             assert result["pos"] == stop
+            if start == 0:
+                run("snapshot", slot=3, kv=False)
         run("snapshot", slot=0, kv=True)
-        a, b = Path(td)/"a", Path(td)/"b"
+        a, b, state, state_again = (Path(td)/name for name in ("a", "b", "state", "state_again"))
+        run("save_snapshot", slot=3, path=str(state))
         run("save_snapshot", slot=0, path=str(a))
+        assert state.stat().st_size < a.stat().st_size
         expected = sample()
         for source in (0, 1):
             run("reset")
@@ -84,6 +88,23 @@ def main():
                 assert digest(a) == digest(b), "snapshot changed after trim and restore"
             current = sample()
             assert current == expected, "different speculative token IDs or acceptance"
+        # The state alone at a shorter position, restored over the KV of the longer file.
+        cut, other = 8192, ids[:100]
+        run("reset")
+        run("feed", ids=ids[:cut])
+        run("feed", ids=other)
+        expected_edit = sample()
+        run("reset")
+        run("trim_kv", keep=0)
+        run("free_snapshot", slot=3)
+        run("load_snapshot", slot=1, path=str(a))
+        run("restore", slot=1)
+        run("load_snapshot", slot=3, path=str(state))
+        assert run("restore", slot=3)["pos"] == cut
+        run("save_snapshot", slot=3, path=str(state_again))
+        assert digest(state) == digest(state_again), "state changed after load"
+        run("feed", ids=other)
+        assert sample() == expected_edit, "different continuation from a state loaded from a file"
         print(json.dumps(dict(snapshot_sha256=digest(a), rounds=expected)))
         engine.stdin.close()
         status = engine.wait(timeout=30)
