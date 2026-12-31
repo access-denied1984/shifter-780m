@@ -99,7 +99,7 @@ also depends on score computation, attention and the rest of the model.
 
 *`3.17bpw_h4_ng8` (`3 bpw` experts, `4 bpw` head, `~16.97 GiB` resident with MTP) is also supported out of the box (`948–996 tok/s` prefill @ 4K–8K, `23.8–24.0 tok/s` 1-tok decode, **43.5 tok/s** MTP `K=3` @ 4K with `3.10 tok/rnd` / `75.7%` accept / `3.22` `avg_toks`, `100%` `argmax=OK` verify).*
 
-**Server startup (cold, NVMe):** `3.17bpw_h4_ng8` reaches serving in ~`42 s`, `SHI4` in ~`41 s`, and `4.17bpw_h5_ng8` loads in ~`26–30 s` warm/staged (`1.05 GiB/s`). The weight upload is batched (one submit per `64 MiB` staging fill) and sourced via `pread()` rather than mmap page faults (contributed by `@crisco-13` in #31); per-phase load timings are logged to `server.log`.
+**Server startup (cold, NVMe):** `3.17bpw_h4_ng8` reaches serving in ~`42 s`, `SHI4` in ~`41 s`, and `4.17bpw_h5_ng8` in ~`20 s` (weight upload `1.8 GiB/s`; the other two were measured before the parallel reads). The weight upload is batched (one submit per `64 MiB` staging fill) and sourced via `pread()` rather than mmap page faults (contributed by `@crisco-13` in #31), with 8 threads for EXL3 shards; per-phase load timings are logged to `server.log`.
 
 **Opt-in memory & speed tuning (contributed by `@MikManenti`):**
 - `ENGINE_KV_Q8=1` (#19): Q8 KV cache (`272 B` vs `512 B` per head/pos, `-47%` main KV memory; `2,750 MiB` vs `4,625 MiB` virtual at 200K capacity including unchanged QSA buffers, `100%` `argmax=OK` verify).

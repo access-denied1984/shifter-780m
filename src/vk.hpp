@@ -93,7 +93,9 @@ public:
   void upload_stage(const Buffer &dst, std::size_t offset, const void *src, std::size_t n);
   // Like upload_stage, but sources the bytes via pread() from a file descriptor
   // (for data that lives in an mmapped file: avoids minor-fault page-in, which
-  // benchmarks ~2.4x slower than pread on this machine).
+  // benchmarks ~2.4x slower than pread on this machine). The reads of one staging
+  // fill run in parallel at the next flush, which throws if one fails, so fd must
+  // stay open until then. Host-visible destinations are read at once.
   void upload_stage_fd(int fd, std::size_t fileOff, const Buffer &dst, std::size_t offset, std::size_t n);
   void upload_flush();
   // Accumulated upload_stage/upload_flush times (ns) + flush count, for load profiling.
@@ -181,6 +183,9 @@ private:
   Buffer staging_;
   struct StagedCopy { std::size_t stagingOff; Buffer dst; std::size_t dstOff; std::size_t n; };
   std::vector<StagedCopy> staged_;
+  struct StagedRead { int fd; std::size_t fileOff, stagingOff, n; };
+  std::vector<StagedRead> stagedReads_;
+  void read_staged();
   std::size_t stagedUsed_ = 0;
   uint64_t stageCpuNs_ = 0, stageGpuNs_ = 0, stageDirectNs_ = 0;
   uint32_t stageFlushes_ = 0;

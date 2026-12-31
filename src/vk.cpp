@@ -1,12 +1,15 @@
 #include "vk.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <system_error>
+#include <thread>
 #include <unistd.h>
 
 namespace vk {
@@ -18,6 +21,7 @@ void check(VkResult r, const char *what) {
 
 namespace {
 constexpr std::size_t stagingBytes = 64ull << 20;
+constexpr std::size_t stagingReaders = 8; // threads that fill the staging buffer from files; they mostly wait for the disk
 constexpr uint32_t maxTimestamps = 2048;
 
 bool has_ext(const std::vector<VkExtensionProperties> &all, const char *name) {
@@ -791,17 +795,7 @@ void Gpu::upload_stage_fd(int fd, std::size_t fileOff, const Buffer &dst, std::s
     std::size_t step = std::min(n, staging_.size);
     if (stagedUsed_ + step > staging_.size || staged_.size() >= 4096)
       upload_flush();
-    auto tCpu = std::chrono::steady_clock::now();
-    std::size_t done = 0;
-    while (done < step) {
-      ssize_t r = ::pread(fd, static_cast<char *>(staging_.map) + stagedUsed_ + done,
-                          step - done, off_t(fileOff + done));
-      if (r <= 0)
-        throw Error("upload_stage_fd: pread failed");
-      done += std::size_t(r);
-    }
-    stageCpuNs_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - tCpu).count());
+    stagedReads_.push_back({fd, fileOff, stagedUsed_, step});
     staged_.push_back({stagedUsed_, dst, offset, step});
     stagedUsed_ += step;
     offset += step;
@@ -810,9 +804,49 @@ void Gpu::upload_stage_fd(int fd, std::size_t fileOff, const Buffer &dst, std::s
   }
 }
 
+void Gpu::read_staged() {
+  if (stagedReads_.empty())
+    return;
+  auto tCpu = std::chrono::steady_clock::now();
+  std::atomic<std::size_t> next{0};
+  std::atomic<bool> failed{false};
+  auto work = [&] {
+    for (std::size_t i; !failed && (i = next++) < stagedReads_.size();) {
+      const StagedRead &rd = stagedReads_[i];
+      for (std::size_t done = 0; done < rd.n;) {
+        ssize_t r = ::pread(rd.fd, static_cast<char *>(staging_.map) + rd.stagingOff + done,
+                            rd.n - done, off_t(rd.fileOff + done));
+        if (r <= 0) {
+          failed = true;
+          return;
+        }
+        done += std::size_t(r);
+      }
+    }
+  };
+  std::vector<std::thread> threads;
+  threads.reserve(stagingReaders);
+  try {
+    for (std::size_t t = 1; t < std::min(stagingReaders, stagedReads_.size()); ++t)
+      threads.emplace_back(work);
+  } catch (const std::system_error &) { // no more threads: read with those that started
+  }
+  work();
+  for (auto &t : threads) t.join();
+  stagedReads_.clear();
+  stageCpuNs_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - tCpu).count());
+  if (failed) {
+    staged_.clear(); // the staging buffer is incomplete: nothing of it may reach the GPU
+    stagedUsed_ = 0;
+    throw Error("upload_stage_fd: pread failed");
+  }
+}
+
 void Gpu::upload_flush() {
   if (staged_.empty())
     return;
+  read_staged();
   auto tGpu = std::chrono::steady_clock::now();
   begin();
   for (const auto &sc : staged_)
