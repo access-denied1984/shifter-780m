@@ -105,6 +105,7 @@ class KeepTestCase(idle.UnloadTestCase):
         engine.prepare(prompt, split=len(prompt) - 1)
         self.assert_holds(engine, prompt)
         list(engine.generate(5, {}))
+        engine.last_used = time.monotonic()  # as Model.run() does
         return engine.last_cache
 
     def assert_holds(self, engine, prompt):

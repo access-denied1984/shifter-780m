@@ -77,6 +77,7 @@ class ScriptedEngine:
         self.spec_k = 3
         self.fg_waiting = 0
         self.fg_serial = fg_serial
+        self.stopping = False
         self.last_spec = (0, 0, 0)
         self.last_cache = "miss"
         self.last_cached_tokens = 0

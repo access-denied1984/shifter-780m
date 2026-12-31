@@ -90,6 +90,7 @@ class ScriptedEngine:
         self.lock = threading.Lock()
         self.capacity = 4096
         self.preempt = False
+        self.stopping = False
         self.last_cached_tokens = 0
         self.last_cache = "miss"
         self.last_spec = (0, 0, 0)

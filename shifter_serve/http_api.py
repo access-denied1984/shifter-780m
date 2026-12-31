@@ -12,6 +12,7 @@ from shifter_serve.engine import (
     ClientGone,
     NotEnoughMemory,
     Preempted,
+    ServerStopping,
     SlotBusy,
     SlotRestoreError,
     SlotSaveError,
@@ -244,7 +245,7 @@ class Handler(BaseHTTPRequestHandler):
             failure = "disconnects"
         except (ValueError, KeyError, TypeError) as e:
             self._send_error(400, str(e), "invalid_request_error")
-        except NotEnoughMemory as e:
+        except (NotEnoughMemory, ServerStopping) as e:
             self._send_error(503, str(e), "unavailable_error")
         except Exception as e:  # engine failure or any other server fault
             self._send_error(500, str(e), "server_error")
@@ -311,7 +312,7 @@ class Handler(BaseHTTPRequestHandler):
                 "server_error")
         except SlotRestoreError as e:
             err(400, "Unable to restore slot: " + str(e), "invalid_request_error")
-        except NotEnoughMemory as e:
+        except (NotEnoughMemory, ServerStopping) as e:
             err(503, str(e), "unavailable_error")
         except (WorkerFailure, OSError) as e:
             err(500, str(e), "server_error")

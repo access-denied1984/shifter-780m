@@ -2,16 +2,19 @@
 
 import base64
 import contextlib
+import glob
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
 import uuid
+import zlib
 
 
 QWEN_EOS = (248046, 248044)     # <|im_end|>, <|endoftext|>
@@ -35,7 +38,12 @@ PROMPT_SAVE_SLOT = PIN_SLOTS + 6  # state-only rewind point at end-of-prompt (ab
 SESSION_BASE_SLOT = PIN_SLOTS + 8  # --session-slots: (KV, split-state) slot pairs of parked conversations
 SESSION_MIN_TOKENS = 2048  # shorter conversations are cheap to prefill again
 SESSION_MIN_FREE_MIB = 256  # emergency floor only: the KV budget (--kv-budget) is what limits parking
-MAX_KEPT = 4  # conversations kept in files over an unload (--keep-conversations)
+MAX_KEPT = 4  # conversations kept in files over an unload or a restart (--keep-conversations)
+KEPT_MAX_AGE_S = 7 * 86400  # default of --conversation-max-age: files that outlive the server are deleted then
+KEPT_CHECK_S = 60  # how often a running server looks for files that are too old
+KEPT_FRAGMENT_AGE_S = 600  # incomplete files are deleted after this; until then a server may be at work on them
+STOP_WAIT_S = 5.0  # how long a stop waits for the engine before it kills the worker
+WORKER_ENV = ("ENGINE_", "QWEN4_", "QWEN36_", "EXL3_")  # prefixes of the variables that change what the worker computes
 KEPT_MIN_DISK_MIB = 256  # disk space left free, and room for the recurrent state in the file
 KV_GROW_MARGIN_MIB = 256  # headroom kept free when KV grows, on top of SESSION_MIN_FREE_MIB
 KV_SLAB_POSITIONS = 4096  # KV memory is bound in slabs: growth is rounded up to one more slab
@@ -101,6 +109,24 @@ def model_fingerprint(path):
     return h.hexdigest()[:32]
 
 
+def file_crc32(path):
+    crc = 0
+    with open(path, "rb") as f:
+        while block := f.read(4 << 20):
+            crc = zlib.crc32(block, crc)
+    return crc
+
+
+def _create_private(path):
+    os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+
+
+def _remove(*paths):
+    for path in paths:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
 def prefix_key(model_fp, tokens):
     h = hashlib.sha256()
     h.update(f"{model_fp}:{len(tokens)}:".encode())
@@ -114,6 +140,10 @@ class WorkerInputError(ValueError):
 
 class WorkerFailure(RuntimeError):
     """The worker died, its pipes broke, or it reported an unsafe error."""
+
+
+class ServerStopping(WorkerFailure):
+    """The server was told to stop: running and queued requests end, and no worker is started."""
 
 
 class NotEnoughMemory(RuntimeError):
@@ -147,11 +177,12 @@ def _is_worker_input_error(message):
 
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
+    stopping = False  # set by stop(); a class default keeps partial instances (tests) working
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
                  preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0, device="", idle_timeout=0.0,
-                 keep_conversations="unload"):
+                 keep_conversations="unload", kept_max_age=KEPT_MAX_AGE_S):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
@@ -221,7 +252,10 @@ class Engine:
         self.load_s = 0.0        # time the current run spent loading the model
         self.keep_conversations = keep_conversations if self.cache_dir else "off"
         self.conversations_dir = os.path.join(self.cache_dir, "conversations")
-        self.kept = []           # [{"tokens", "file", "last_used"}]: conversations unload() wrote to disk
+        self.kept_max_age = kept_max_age
+        # Conversations unload() wrote to disk: [{"tokens", "last_used", "kv_path", "file", "meta_path", "crc32"}].
+        # `file` keeps one open that has no name; the last two belong to one that survives the server.
+        self.kept = []
         self._spawn()
         if self.kv_row_bytes != 512:
             # A snapshot only loads into an engine with the KV format that wrote it (Q8 or Q4).
@@ -229,7 +263,12 @@ class Engine:
         if self.stall_timeout > 0:
             threading.Thread(target=self._stall_watchdog, daemon=True).start()
         if self.cache_dir:
-            self._remove_stale_saves()
+            files = self._sweep_conversations()
+            if self.keep_conversations == "restart":
+                self.conversations_fp = self._conversations_fp()
+                self._list_kept(files)
+            if files or self.keep_conversations == "restart":
+                threading.Thread(target=self._expire_loop, daemon=True).start()
             self._load_disk_cache()
         self.last_used = time.monotonic()
         if self.idle_timeout > 0:
@@ -242,14 +281,18 @@ class Engine:
 
     def _spawn(self):
         """Start the worker and consume its startup hello."""
+        if self.stopping:
+            raise WorkerFailure("the server is stopping")
         free = _mem_available_mib()
+        # A supervisor or Ctrl-C signals the worker too. It inherits this mask and so lives until stop() has saved.
+        held = (signal.SIGTERM, signal.SIGINT) if self.keep_conversations == "restart" else ()
         try:
-            self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      text=True, bufsize=1)
-        except OSError as e:
-            self.p = None
-            raise WorkerFailure(f"engine failed to start: {e}") from None
-        try:
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, held)
+            try:
+                self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          text=True, bufsize=1)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
             hello = self.read()
             self.capacity, self.vocab, self.spec_k, self.vision = self._parse_hello(hello, self.cmd[0])
             self.kv_row_bytes = int(hello.get("kv_row_bytes", 512))
@@ -261,6 +304,9 @@ class Engine:
             self.load_mib = (free or 0) - (_mem_available_mib() or 0)
             if self.token_table is not None and self.caps.get("tool_grammar"):
                 self._send_token_table(self._request)
+        except OSError as e:
+            self._retire_worker()
+            raise WorkerFailure(f"engine failed to start: {e}") from None
         except WorkerInputError as e:
             # An error reply is never a hello; report it as the startup failure.
             self._retire_worker()
@@ -293,7 +339,10 @@ class Engine:
         if p is None:
             return
         try:
-            p.terminate()
+            if self.keep_conversations == "restart":
+                p.kill()  # it holds SIGTERM back
+            else:
+                p.terminate()
             p.wait(timeout=5)
         except subprocess.TimeoutExpired:
             try:
@@ -337,6 +386,8 @@ class Engine:
         try:
             self._spawn()
         except WorkerFailure as e:
+            if self.stopping:
+                raise ServerStopping("the server is stopping") from None
             self.broken_reason = f"{reason}; restart failed: {e}"
             sys.stderr.write(f"engine: restart failed ({e}); next request retries\n")
         else:
@@ -424,18 +475,33 @@ class Engine:
             if self.p is not None:
                 self.unload(self.idle_timeout)
 
-    def unload(self, idle=0.0):
+    def stop(self):
+        """End the worker with the server (--keep-conversations restart), after the same saves as in unload()."""
+        self.stopping = True
+        with self._fg_wait_lock:
+            self.fg_waiting += 1  # background compaction and an unload under way give up the lock
+        if not self.unload(wait=STOP_WAIT_S):
+            sys.stderr.write("engine: the worker is still busy, killing it; conversations are not saved\n")
+            self.kill_worker()
+
+    def kill_worker(self):
+        p = self.p
+        if p is not None:
+            p.kill()
+
+    def unload(self, idle=0.0, wait=0.0):
         """Stop the worker to free the model's memory; the next call() starts it again.
         Conversations are written to files first (--keep-conversations).
 
         Returns False, with the worker still running, when the engine is busy, a request is
-        waiting or arrives during the saves, or the last one ended less than `idle` seconds ago."""
+        waiting or arrives during the saves, or the last one ended less than `idle` seconds ago.
+        stop() sets `wait`, the seconds a busy engine gets to finish; then waiting requests do not count."""
         t0 = time.monotonic()
-        if not self.lock.acquire(blocking=False):
+        if not self.lock.acquire(timeout=wait):
             return False
         try:
             def in_use():
-                return self.fg_waiting > 0 or t0 - self.last_used < idle
+                return not wait and (self.fg_waiting > 0 or t0 - self.last_used < idle)
 
             if in_use():
                 return False
@@ -510,17 +576,94 @@ class Engine:
         self.prompt_snapshot = None  # the end-of-prompt rewind point died with the state
         self.live_owner = "active"
 
-    # --- conversations kept over an unload (--keep-conversations) ---
+    # --- conversations kept over an unload or a restart (--keep-conversations) ---
 
-    def _remove_stale_saves(self):
-        """Delete what a server killed in the middle of a save left behind. The age spares the
-        save another server may be writing to the same directory now."""
+    def _conversations_fp(self):
+        """Identity of what computes the KV and state. model_fp does not tell weights of the same size apart,
+        and any other setting or engine build may give the same tokens another state."""
+        argv = list(self.cmd)
+        capacity = argv.index("--capacity")
+        del argv[capacity:capacity + 2]
+        option = dict(zip(argv, argv[1:]))
+        model = option["--model"]
+        engine = shutil.which(argv[0]) or argv[0]
+        paths = [engine, model]
+        shaders = os.path.join(os.path.dirname(engine), "spv")  # make builds them separately from the engine
+        paths += [shaders] if os.path.isdir(shaders) else []
+        paths += [option[k] for k in ("--draft", "--engram", "--mmproj", "--mtp-file") if k in option]
+        paths += glob.glob(glob.escape(model).replace("-00001-of-", "-*-of-"))  # the shards of a split GGUF
+        if "--engram" not in option:  # the worker looks for one itself: find_engram_file() in src/qwen4.cpp
+            parent = glob.escape(os.path.dirname(os.path.abspath(model)))
+            paths += glob.glob(f"{parent}/*engram*") + glob.glob(f"{parent}/qwen4/*engram*")
+        files = set()
+        for path in paths:
+            for p in [e.path for e in os.scandir(path) if e.is_file()] if os.path.isdir(path) else [path]:
+                st = os.stat(p)
+                files.add((os.path.basename(p), st.st_size, st.st_mtime_ns))
+        env = sorted(kv for kv in os.environ.items() if kv[0].startswith(WORKER_ENV))
+        return hashlib.sha256(repr((self.model_fp, argv, sorted(files), env)).encode()).hexdigest()[:32]
+
+    def _expire_loop(self):
+        """Delete files that become too old while the server runs, also while the model is unloaded."""
+        while True:
+            time.sleep(KEPT_CHECK_S)
+            with self.lock:  # not during a load or a save; the worker is not needed
+                self._sweep_conversations()
+
+    def _sweep_conversations(self):
+        """Delete conversation files that are incomplete, unused for too long or too many, whatever model or
+        server wrote them. Return the others as [(path without suffix, meta)]."""
+        found = {}  # path without suffix -> {suffix: mtime}
         with contextlib.suppress(OSError):
             for entry in os.scandir(self.conversations_dir):
+                name = re.fullmatch(r"([0-9a-f]{32})(\.kv|\.kv\.tmp|\.json|\.json\.tmp|\.json\.loading)", entry.name)
                 with contextlib.suppress(OSError):
-                    if (re.fullmatch(r"[0-9a-f]{32}\.kv(\.tmp)?", entry.name)
-                            and time.time() - entry.stat().st_mtime > 600):
-                        os.remove(entry.path)
+                    if name:
+                        base = os.path.join(self.conversations_dir, name[1])
+                        found.setdefault(base, {})[name[2]] = entry.stat().st_mtime
+        now, whole = time.time(), []
+        for base, files in found.items():
+            meta = self._read_kept_meta(base + ".json") if {".kv", ".json"} <= files.keys() else None
+            if meta:
+                whole.append((base, meta))
+                del files[".kv"], files[".json"]
+            if files and now - max(files.values()) > KEPT_FRAGMENT_AGE_S:
+                _remove(*(base + suffix for suffix in files))
+        whole.sort(key=lambda f: f[1]["updated"], reverse=True)
+        kept = [f for f in whole if now - f[1]["updated"] <= self.kept_max_age][:MAX_KEPT]
+        for base, _ in (f for f in whole if f not in kept):
+            _remove(base + ".json", base + ".kv")
+        for rec in [r for r in self.kept if r["meta_path"] and not os.path.exists(r["kv_path"])]:
+            self._drop_kept(rec)
+        return kept
+
+    @staticmethod
+    def _read_kept_meta(path):
+        try:
+            with open(path) as f:
+                meta = json.load(f)
+            if isinstance(meta["tokens"], list) and isinstance(meta["crc32"], int):
+                return dict(meta, updated=float(meta["updated"]))
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+            pass
+        return None  # damaged: treated as missing
+
+    def _write_kept_meta(self, rec):
+        _create_private(rec["meta_path"] + ".tmp")
+        updated = time.time() - (time.monotonic() - rec["last_used"])
+        self._write_meta(rec["meta_path"], rec["tokens"], updated, self.conversations_fp, rec["crc32"])
+
+    def _list_kept(self, files):
+        """Take over what an earlier server with the same identity left in `files`."""
+        for base, meta in files:
+            if (meta.get("version") == 1 and meta.get("model_fp") == self.conversations_fp
+                    and len(meta["tokens"]) < self.capacity):
+                self.kept.append({"tokens": meta["tokens"], "kv_path": base + ".kv", "file": None,
+                                  "last_used": time.monotonic() - (time.time() - meta["updated"]),
+                                  "meta_path": base + ".json", "crc32": meta["crc32"]})
+        if self.kept:
+            sys.stderr.write(f"conversation: found {', '.join(str(len(r['tokens'])) for r in self.kept)} "
+                             "tokens of an earlier server\n")
 
     def _save_conversations(self, in_use):
         """Write the live conversation, then the parked ones, to files until in_use() says stop.
@@ -533,7 +676,7 @@ class Engine:
         if SESSION_MIN_TOKENS <= len(ckpt) < len(self.tokens) and call(op="restore", slot=slot).get("ok"):
             self.tokens = list(ckpt)
             self.prompt_snapshot = None
-        self._save_live(time.monotonic())
+        self._save_live(self.last_used)
         for i, rec in sorted(self.sessions.items(), key=lambda kv: kv[1]["last_used"], reverse=True):
             if in_use():
                 return
@@ -556,27 +699,28 @@ class Engine:
         """Write the live conversation to a file and record it in `kept`, or log why not."""
         tokens = list(self.tokens)
         n = len(tokens)
-        if not n or any(r["tokens"] == tokens for r in self.kept):
+        if not n or any(r["tokens"] == tokens and (r["file"] or os.path.exists(r["kv_path"])) for r in self.kept):
             return
         t0 = time.monotonic()
-        file, refusal = None, self._save_refusal(tokens, last_used, n)
+        rec, refusal = None, self._save_refusal(tokens, last_used, n)
         if not refusal:
             try:
-                file = self._write_live()
+                rec = self._write_live(tokens, last_used)
             except OSError as e:
                 refusal = str(e)
-        if file is None:
+        if rec is None:
             sys.stderr.write(f"conversation: {n} tokens not saved, {refusal or 'the worker refused'}\n")
         else:
-            self._add_kept(tokens, file, last_used)
+            self._add_kept(rec)
             sys.stderr.write(f"conversation: saved {n} tokens ({time.monotonic() - t0:.2f} s)\n")
+            self._sweep_conversations()
         # Last, so that a worker that dies here does not take a finished save with it.
         self._call_no_restart(op="free_snapshot", slot=self._action_slot())
 
-    def _add_kept(self, tokens, file, last_used):
-        for r in [r for r in self.kept if tokens[:len(r["tokens"])] == r["tokens"]]:
+    def _add_kept(self, rec):
+        for r in [r for r in self.kept if rec["tokens"][:len(r["tokens"])] == r["tokens"]]:
             self._drop_kept(r)
-        self.kept.append({"tokens": tokens, "file": file, "last_used": last_used})
+        self.kept.append(rec)
         while len(self.kept) > MAX_KEPT:
             self._drop_kept(min(self.kept, key=lambda r: r["last_used"]))
 
@@ -589,6 +733,8 @@ class Engine:
             return "it contains images"
         if sum(r["last_used"] > last_used for r in self.kept) >= MAX_KEPT:
             return f"{MAX_KEPT} more recent ones are kept"
+        if self.keep_conversations == "restart" and time.monotonic() - last_used > self.kept_max_age:
+            return "unused for too long"
         free = _mem_available_mib()
         if free is not None and free < positions * self.kv_pos_bytes / 1048576 + SESSION_MIN_FREE_MIB:
             return f"only {free:.0f} MiB of memory available"
@@ -601,19 +747,34 @@ class Engine:
             return f"only {disk:.0f} MiB of disk space available"
         return None
 
-    def _write_live(self):
-        """Write the live KV+state to a file and return it open, or None if the worker refuses.
-        Its name is gone afterwards, so the data goes away with this process, however that ends."""
-        slot = self._action_slot()
-        path = os.path.join(self.conversations_dir, f"{uuid.uuid4().hex}.kv")
+    def _write_live(self, tokens, last_used):
+        """Write the live KV+state to a file. Return its record for `kept`, or None if the worker refuses.
+        Its name is gone afterwards, so the data goes away with this process, however that ends; only
+        --keep-conversations restart leaves it the name and adds a .json."""
+        slot, survives = self._action_slot(), self.keep_conversations == "restart"
+        base = os.path.join(self.conversations_dir, uuid.uuid4().hex)
+        kv_path, meta_path = base + ".kv", base + ".json"
+        rec = {"tokens": tokens, "last_used": last_used, "kv_path": kv_path, "file": None,
+               "meta_path": None, "crc32": None}
+        complete = False
         try:
-            saved = (self._call_no_restart(op="snapshot", slot=slot, kv=True).get("ok")
-                     and self._call_no_restart(op="save_snapshot", slot=slot, path=path).get("ok"))
-            return open(path, "rb") if saved else None
+            if survives:
+                _create_private(kv_path + ".tmp")
+            if not (self._call_no_restart(op="snapshot", slot=slot, kv=True).get("ok")
+                    and self._call_no_restart(op="save_snapshot", slot=slot, path=kv_path).get("ok")):
+                return None
+            if survives:
+                rec.update(meta_path=meta_path, crc32=file_crc32(kv_path))
+                self._write_kept_meta(rec)  # last: a .kv without a .json does not count
+                complete = True
+            else:
+                rec["file"] = open(kv_path, "rb")
+                rec["kv_path"] = f"/proc/{os.getpid()}/fd/{rec['file'].fileno()}"
+            return rec
         finally:
-            for name in (path, path + ".tmp"):  # the worker writes .tmp first and may die doing so
-                with contextlib.suppress(OSError):
-                    os.remove(name)
+            if not complete:
+                # The worker writes .tmp first and may die doing so.
+                _remove(kv_path, kv_path + ".tmp", meta_path, meta_path + ".tmp")
 
     def _load_kept(self, rec):
         """Make a conversation kept on disk live again; return its length (0 on failure)."""
@@ -625,12 +786,23 @@ class Engine:
             return 0
         t0 = time.monotonic()
         slot = self._action_slot()
+        ok = stays = False
         try:
-            path = f"/proc/{os.getpid()}/fd/{rec['file'].fileno()}"
-            ok = (self.call(op="load_snapshot", slot=slot, path=path).get("ok")
+            if rec["meta_path"]:
+                self._begin_load(rec)
+            ok = (self.call(op="load_snapshot", slot=slot, path=rec["kv_path"]).get("ok")
                   and self.call(op="restore", slot=slot).get("ok"))
+            stays = ok and rec["meta_path"]  # the next stop may be cut short before it saves
+        except ServerStopping:
+            stays = True  # stop() killed the worker, not this file
+            raise
+        except OSError as e:
+            sys.stderr.write(f"conversation: {e}\n")
         finally:
-            self._drop_kept(rec)  # a file that failed is not tried again
+            if stays:
+                self._end_load(rec)
+            else:
+                self._drop_kept(rec)  # a file that failed is not tried again
         self.call(op="free_snapshot", slot=slot)
         if not ok:
             sys.stderr.write(f"conversation: loading {n} tokens failed\n")
@@ -639,9 +811,29 @@ class Engine:
         sys.stderr.write(f"conversation: loaded {n} tokens ({time.monotonic() - t0:.2f} s)\n")
         return n
 
+    @staticmethod
+    def _begin_load(rec):
+        """Rename the .json, so that a file that kills the worker or the server is never tried again, and
+        check the .kv."""
+        os.utime(rec["meta_path"])  # the sweep of another server spares it from now on, not from the last use
+        os.rename(rec["meta_path"], rec["meta_path"] + ".loading")
+        if file_crc32(rec["kv_path"]) != rec["crc32"]:
+            raise OSError("the file is damaged")
+
+    def _end_load(self, rec):
+        rec["last_used"] = time.monotonic()
+        try:
+            os.rename(rec["meta_path"] + ".loading", rec["meta_path"])
+            self._write_kept_meta(rec)
+        except OSError as e:
+            sys.stderr.write(f"conversation: last use not recorded ({e})\n")
+
     def _drop_kept(self, rec):
         self.kept.remove(rec)
-        rec["file"].close()
+        if rec["file"]:
+            rec["file"].close()
+        else:
+            _remove(rec["meta_path"], rec["meta_path"] + ".loading", rec["kv_path"])
 
     # --- POST /slots/:id_slot actions (llama.cpp-compatible save/restore/erase) ---
     #
@@ -903,11 +1095,12 @@ class Engine:
                 return slot
         return min(self.pinned, key=lambda s: self.pinned[s]["last_used"])
 
-    def _write_meta(self, meta_path, tokens, updated):
+    def _write_meta(self, meta_path, tokens, updated, model_fp=None, crc32=None):
         tmp = meta_path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"version": 1, "model_fp": self.model_fp, "pos": len(tokens),
-                       "tokens": tokens, "updated": updated}, f)
+            json.dump({"version": 1, "model_fp": model_fp or self.model_fp, "pos": len(tokens),
+                       "tokens": tokens, "updated": updated,
+                       **({} if crc32 is None else {"crc32": crc32})}, f)
         os.replace(tmp, meta_path)
 
     def _prune_disk_cache(self):
@@ -1160,6 +1353,8 @@ class Engine:
         pos = start
         chunk = self.preempt_chunk if self.preempt else end - start
         while pos < end:
+            if self.stopping:
+                raise ServerStopping("the server is stopping")
             stop = min(pos + chunk, end)
             if stop < end:
                 for im in (images or ()):
@@ -1186,7 +1381,7 @@ class Engine:
            preloaded at startup and surviving session clears / background requests)
         4. `self.disk_pins` (additional persisted KV+GDN prefixes on disk, loaded on demand)
         5. `self.sessions` (conversations parked on the GPU)
-        6. `self.kept` (conversations written to disk when the model was unloaded)
+        6. `self.kept` (conversations written to disk when the model was unloaded or the server stopped)
         """
         self.ensure_active_live()
         self.fg_saved_tokens = None
@@ -1246,7 +1441,7 @@ class Engine:
             done = self._load_kept(best_ref)
             if done:
                 self.last_cache = f"file@{done}"
-                # The file is gone: keep a point to rewind to after a preempted prefill or an edited reply.
+                # The file may be gone: keep a point to rewind to after a preempted prefill or an edited reply.
                 if self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False).get("ok"):
                     self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
             else:
@@ -1364,8 +1559,8 @@ class Engine:
                 self._feed_range(prompt, done, len(prompt), images=images, preempted=preempted, base=fed)
                 fed += len(prompt) - done
             completed = True
-        except Preempted:
-            # A newer request superseded this one. The KV over prompt[:done] is
+        except (Preempted, ServerStopping):
+            # A newer request superseded this one, or the server stops. The KV over prompt[:done] is
             # consistent, so any snapshot taken along that prefix (a checkpoint of
             # this prepare, an older `active` one, or the previous end-of-prompt
             # rewind point) is still valid: rewind to the longest one, so the next

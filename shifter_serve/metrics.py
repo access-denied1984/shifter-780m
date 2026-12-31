@@ -25,6 +25,10 @@ class Metrics:
             if failure:
                 self._totals[failure] += 1
 
+    def in_flight(self):
+        with self._lock:
+            return self._gauges["in_flight"]
+
     def record(self, timings):
         with self._lock:
             for field in self.TOTALS:

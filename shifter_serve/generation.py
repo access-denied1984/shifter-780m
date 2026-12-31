@@ -30,6 +30,7 @@ from .engine import (
     FEED_CHUNK,
     FG_SAVE_SLOT,
     QWEN_EOS,
+    ServerStopping,
     WorkerFailure,
     WorkerInputError,
     _mem_available_mib,
@@ -168,6 +169,7 @@ class Model:
                              stall_timeout=args.worker_stall_timeout,
                              idle_timeout=getattr(args, "idle_timeout", 0.0),
                              keep_conversations=getattr(args, "keep_conversations", "unload"),
+                             kept_max_age=getattr(args, "conversation_max_age", 168.0) * 3600,
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
         self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
@@ -897,6 +899,8 @@ class Model:
         e = self.engine
         e.last_used = time.monotonic()
         with e.lock:
+            if e.stopping:
+                raise ServerStopping("the server is stopping")
             e.load_s = 0.0
             try:
                 yield
@@ -983,6 +987,8 @@ class Model:
             stop_word = False  # True => a full stop sequence ended the run
             try:
                 for item in gen:
+                    if e.stopping:
+                        raise ServerStopping("the server is stopping")
                     if serial is not None and e.fg_serial != serial:
                         finish = None  # superseded by a newer request; handler stops quietly
                         break

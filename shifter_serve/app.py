@@ -1,8 +1,10 @@
 """Startup and CLI wiring for the shifter-780m HTTP server."""
 
 import argparse
+import contextlib
 import math
 import os
+import signal
 import sys
 import time
 from http.server import ThreadingHTTPServer
@@ -31,6 +33,58 @@ def _http_url(host, port):
     return f"http://{host}:{port}/v1"
 
 
+class _Stderr:
+    """stderr whose reader may be gone: `| tee` dies of the same Ctrl-C, and the stop must go on."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, text):
+        with contextlib.suppress(OSError):
+            self.stream.write(text)
+
+    def flush(self):
+        with contextlib.suppress(OSError):
+            self.stream.flush()
+
+
+def _handle_stop_signals():
+    """End the main thread after the first SIGTERM or SIGINT; _stop() then saves. Returns the check that the
+    loop of the server has to make: an exception raised in the handler can get lost, for example in
+    Thread.start() for a new connection or in a weakref callback."""
+    first = None
+
+    def on_signal(signum, frame):
+        nonlocal first
+        if first is None:
+            first = time.monotonic()
+            if Handler.model is None:
+                sys.exit(0)  # do not wait until the model is loaded
+            return
+        # Wrappers such as `uv run` deliver a signal twice. Only a later Ctrl-C means it.
+        if signum == signal.SIGINT and time.monotonic() - first > 1.0:
+            if Handler.model is not None:
+                Handler.model.engine.kill_worker()
+            os._exit(130)
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, on_signal)
+
+    def check():
+        if first is not None:
+            sys.exit(0)  # not srv.shutdown(): it waits for the loop that this thread runs
+    return check
+
+
+def _stop(srv):
+    srv.server_close()
+    Handler.model.engine.stop()
+    # The handler threads end with the process: let them answer their requests first.
+    deadline = time.monotonic() + 1.0
+    while Handler.metrics.in_flight() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=os.path.join(HERE, "models/Qwen3.6-35B-A3B-SQ4.gguf"))
@@ -52,7 +106,7 @@ def main():
     ap.add_argument("--capacity", type=int, default=204800)
     ap.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR,
                     help="Directory for persisted system-prompt KV caches, and for conversations while the model "
-                         "is unloaded (empty to disable)")
+                         "is unloaded or the server is down (empty to disable)")
     ap.add_argument("--reasoning-budget", type=int, default=-1,
                     help="Limit generated reasoning tokens on Qwen4 chat requests (-1 is unlimited)")
     ap.add_argument("--session-slots", type=int, default=0,
@@ -70,10 +124,14 @@ def main():
     ap.add_argument("--idle-timeout", type=float, default=0.0,
                     help="Unload the model after this many seconds without a request; the next request "
                          "loads it again (default 0: off)")
-    ap.add_argument("--keep-conversations", choices=("off", "unload"), default="unload",
+    ap.add_argument("--keep-conversations", choices=("off", "unload", "restart"), default="unload",
                     help="unload: write the live and the parked conversations to --cache-dir while the model is "
-                         "unloaded, so that they are not read again; off: lose them. An empty --cache-dir "
+                         "unloaded, so that they are not read again; restart: also when the server is stopped, "
+                         "and leave the files there for the next one; off: lose them. An empty --cache-dir "
                          "acts like off (default: unload)")
+    ap.add_argument("--conversation-max-age", type=float, default=168.0, metavar="HOURS",
+                    help="Delete the files of --keep-conversations restart this many hours after the last use of "
+                         "the conversation, while a server runs or when the next one starts (default 168: a week)")
     ap.add_argument("--max-tokens", type=int, default=0,
                     help="completion tokens when a request omits max_tokens, like llama-server -n "
                          "(default 0: to the end of the context)")
@@ -133,12 +191,20 @@ def main():
         ap.error("--reasoning-budget must be >= -1")
     if not 0 <= args.idle_timeout < math.inf:
         ap.error("--idle-timeout must be a finite number >= 0")
+    if not 0 < args.conversation_max_age < math.inf:
+        ap.error("--conversation-max-age must be a finite number > 0")
+    survives = args.keep_conversations == "restart"
+    if survives and not args.cache_dir:
+        ap.error("--keep-conversations restart needs a --cache-dir")
     generation.DEFAULT_SAMPLING.update(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k)
     generation.DEFAULT_MAX_TOKENS = args.max_tokens
     try:
         os.nice(10)
     except OSError:
         pass
+    if survives:
+        sys.stderr = _Stderr(sys.stderr)
+        check_stop = _handle_stop_signals()
     sys.stderr.write(f"starting server on {_http_url(args.host, args.port)} (loading model)\n")
     sys.stderr.flush()
     tLoad = time.time()
@@ -148,4 +214,10 @@ def main():
     url = _http_url(args.host, srv.server_address[1])
     sys.stderr.write(f"serving {Handler.model.name} on {url} (port {srv.server_address[1]}) in {loadSec:.1f} s\n")
     sys.stderr.flush()
-    srv.serve_forever()
+    if survives:
+        srv.service_actions = check_stop
+    try:
+        srv.serve_forever()
+    except SystemExit:
+        _stop(srv)
+        os._exit(0)  # daemon threads or a repeated signal can abort the normal way out
