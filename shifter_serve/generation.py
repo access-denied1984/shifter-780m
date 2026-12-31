@@ -287,8 +287,8 @@ class Model:
                 kwargs.pop("preserve_thinking", None)
                 if body.get("preserve_thinking") is not None:
                     kwargs["preserve_thinking"] = as_bool(body["preserve_thinking"], "preserve_thinking")
-                elif self.preserve_thinking:
-                    kwargs["preserve_thinking"] = True
+                else:  # also when it is off: a template may default to true
+                    kwargs["preserve_thinking"] = self.preserve_thinking
             else:
                 kwargs["preserve_thinking"] = as_bool(kwargs["preserve_thinking"], "preserve_thinking")
             if effort is not None:
@@ -317,8 +317,8 @@ class Model:
             kwargs.pop("preserve_thinking", None)
             if body.get("preserve_thinking") is not None:
                 kwargs["preserve_thinking"] = as_bool(body["preserve_thinking"], "preserve_thinking")
-            elif self.preserve_thinking:
-                kwargs["preserve_thinking"] = True
+            else:  # also when it is off: a template may default to true
+                kwargs["preserve_thinking"] = self.preserve_thinking
         else:
             kwargs["preserve_thinking"] = as_bool(kwargs["preserve_thinking"], "preserve_thinking")
 

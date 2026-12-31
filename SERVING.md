@@ -36,7 +36,7 @@ Key `serve.py` flags:
     slower (19.4 / 19.1 tok/s); 0.35 gave 20.2.
 - `--no-thinking` (default thinking off when requests omit `enable_thinking` / `reasoning_effort`)
 - `--reasoning-budget N` (Qwen4 reasoning token budget, default `-1` for unlimited)
-- `--no-preserve-thinking` (strip `<think>` blocks from earlier assistant turns instead of keeping them for KV prefix cache reuse)
+- `--no-preserve-thinking` (strip `<think>` blocks from earlier assistant turns instead of keeping them for KV prefix cache reuse: prompts get shorter, but more is read again at each new question, most of all after tool calls)
 - `--no-tool-grammar` (do not constrain tool calls to the chat template's form; see [Tool calls](#tool-calls))
 - `--preempt` (a newer chat request stops the one in flight instead of queueing behind it; for a single interactive user whose client does not close abandoned streams)
 - `--preempt-chunk N` (tokens per feed call while `--preempt` is on, default 4096. Trade-off: cancel wait ≈ N ÷ prefill speed (4096 ≈ 7 s at ~650 tok/s), while each extra feed call costs ~5–10% prefill throughput on iGPUs; prefer a larger N like 8192 when long prefills are much more common than cancels)
