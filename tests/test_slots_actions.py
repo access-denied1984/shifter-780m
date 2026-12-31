@@ -59,6 +59,7 @@ def make_engine(tokens=None, model_fp="fp1", capacity=100, session_slots=0,
     e.session_slots = session_slots
     e.vision = vision
     e.fg_waiting = 0
+    e.kept = []
     e.generation = 0
     e.p = object()  # non-None: the real call() would try to recover otherwise
     e.snaps = {}    # slot -> {"tokens": [...]}: the simulated snapshot slots

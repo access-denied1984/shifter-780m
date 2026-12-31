@@ -44,6 +44,7 @@ Key `serve.py` flags:
 - `--slots` / `--no-slots` (serve the llama.cpp-compatible `GET /slots` monitoring endpoint; default on), `--slot-save-path DIR` (directory for `POST /slots` save/restore state files; empty by default, which disables the slot actions)
 - `--kv-budget N` (context positions whose KV may be held at once: the live conversation plus parked conversations and pinned prefixes; parked ones are dropped oldest first to stay within it; default `0` = `--capacity`). The KV lives in pinned GTT memory, so running out of RAM kills the engine instead of swapping: before the KV grows the server also checks `MemAvailable` and drops parked conversations, then pinned prefixes, and after a shorter conversation it gives unused KV pages back (`trim_kv`). Useful on 24 GB machines.
 - `--idle-timeout SECONDS` (unload the model after this long without a request; the next one loads it again; default `0` = off; see [Unloading the idle model](#unloading-the-idle-model))
+- `--keep-conversations off|unload` (default `unload`: conversations are kept in `--cache-dir` while the model is unloaded, so they are not read again; `off`, or an empty `--cache-dir`, loses them)
 - `--temperature`, `--top-p`, `--top-k` (defaults for requests that omit them: `0.6`, `0.95`, `20`), `--max-tokens N` (reply limit for requests without `max_tokens`, like llama-server `-n`; default `0` = to the end of the context)
 - `--mtp-file PATH` (standalone MTP safetensors that replaces the checkpoint's MTP module)
 - `/chat/completions`, `/completions` and `/models` are also served without the `/v1` prefix, for clients that call the base URL the way llama-server allows.
@@ -178,7 +179,7 @@ Field reference:
 | `total` | int | Uncached prompt tokens requiring prefill (`prompt_tokens - cached_tokens`) |
 | `prompt_tokens` | int | Total tokenized prompt length |
 | `cached_tokens` | int | Prefix tokens reused from KV/state cache before prefilling started |
-| `cache` | string | Prefix cache source (`"miss"`, `"live@N"`, `"snap@N"`, `"pinned@N"`, `"disk@N"`, or `"ephemeral"`) |
+| `cache` | string | Prefix cache source (`"miss"`, `"live@N"`, `"snap@N"`, `"pinned@N"`, `"disk@N"`, `"session@N"`, `"file@N"`, or `"ephemeral"`) |
 | `percent` | float | Completion percentage (`0.0`–`100.0`) |
 | `tok_s` | float | Average prefill throughput so far (`done / elapsed_s`) |
 | `elapsed_s` | float | Wall seconds elapsed since prefill started |
@@ -319,10 +320,16 @@ The engine worker keeps the model in memory until the server exits. With `--idle
 
 - `POST /unload` unloads at once, with or without `--idle-timeout`: `200 {"loaded": false}`, also when the model is already unloaded, or `503 unavailable_error` while a request is running or waiting (or background compaction is working).
 - `GET /health` reports `"loaded"`: `false` while the model is unloaded or loading.
-- **Conversations are not kept.** The live conversation and those parked with `--session-slots` are lost, and their next request reads the whole prompt again. System prompts saved in `--cache-dir` survive and are loaded from disk.
+- **Conversations are kept on disk while the model is unloaded.** The live conversation and those parked with `--session-slots` are written to `<cache-dir>/conversations` before the worker stops. Each is loaded again by the next request that continues it (`cache` label `file@N`), which then reads only the last reply and the new message.
+  - At most four are kept, the least recently used are dropped first. Not kept are conversations with images, those under 2048 tokens, and those for which memory or disk space is short; the log names the reason, and their next request reads the whole prompt.
+  - They last until they are loaded again, dropped or erased, and at the latest until the server ends. The files hold the conversation's text as KV and state. They have no name in the file system: nobody finds them there, and they are gone when the server ends. Only a server stopped or killed in the middle of a save leaves a file behind; a later start removes it once it is 10 minutes old.
+  - Each file takes the conversation's tokens times the `kv_pos_bytes` the worker reports at startup, plus the recurrent state. Twice the first part and 256 MiB must be free on the disk to save it. Loading needs memory for up to two copies of the conversation's KV; if that is not available, the prompt is read again.
+  - A request that arrives during the saves waits for the current one and stops the unload; `POST /unload` then answers `503`. Saving and loading send no progress, so a `--worker-stall-timeout` shorter than that ends the worker, and the conversations not yet saved, or the one being loaded, are lost.
+  - `--keep-conversations off` writes nothing: the next request of every conversation reads the whole prompt again.
+- System prompts saved in `--cache-dir` survive in any case and are loaded from disk.
 - The first request afterwards waits until the model is loaded, then for its prefill; a stream sends no progress while the model loads. The load time is not part of `prompt_ms` or of the prompt speed in `timings` and `/metrics`. A request that fails validation, such as a prompt longer than `--capacity`, does not load the model.
 - Before loading again the server compares `MemAvailable` with what loading the model took from it, or with what the unload gave back if that was less. If less is available, the request fails with `503 unavailable_error` (an SSE error event once streaming) and a message with both numbers; the next request tries again.
-- While unloaded, `POST /slots/0?action=save` fails with "the model is not loaded", `erase` answers `n_erased: 0` without loading the model, and `restore` loads it.
+- While unloaded, `POST /slots/0?action=save` fails with "the model is not loaded", `erase` answers `n_erased: 0` without loading the model but deletes the kept conversations, and `restore` loads it.
 
 ---
 
@@ -350,6 +357,7 @@ Deliberate deviations from llama.cpp, all documented here:
 - **The save file is shifter-internal**: the worker's KV snapshot (`<filename>`) plus a token-list sidecar (`<filename>.json`, validated by model fingerprint and KV layout). Saves and restores interoperate only between shifter servers of the same model — not with llama.cpp's state format.
 - **Saving an empty slot fails** (`500 "Unable to save slot: the slot holds no conversation"`): the worker refuses empty snapshots; llama.cpp would save an empty state.
 - **Only the end-of-conversation state is saved**: the KV+state at the last token plus the token list. The state-only split checkpoints are not preserved, so a restored conversation reuses its live prefix and rebuilds checkpoints on the next request.
+- **Erase also deletes the live conversation's file** kept over an [unload](#unloading-the-idle-model). When it is not clear which file that is, for example while the model is unloaded, all of them are deleted.
 - **Restore replaces the live conversation** (and any paused background candidate is brought back first, then replaced); llama.cpp's restore likewise overwrites the slot.
 - **Vision models cannot save**: the worker refuses snapshots of multimodal-rope state (`500 "Unable to save slot: vision slot state cannot be saved"`). Supporting this would require engine changes.
 

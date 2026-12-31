@@ -167,6 +167,7 @@ class Model:
                              kv_budget=getattr(args, "kv_budget", 0),
                              stall_timeout=args.worker_stall_timeout,
                              idle_timeout=getattr(args, "idle_timeout", 0.0),
+                             keep_conversations=getattr(args, "keep_conversations", "unload"),
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
         self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))

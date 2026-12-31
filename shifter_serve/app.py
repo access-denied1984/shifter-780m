@@ -51,7 +51,8 @@ def main():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--capacity", type=int, default=204800)
     ap.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR,
-                    help="Directory for persisted system-prompt KV caches (empty to disable)")
+                    help="Directory for persisted system-prompt KV caches, and for conversations while the model "
+                         "is unloaded (empty to disable)")
     ap.add_argument("--reasoning-budget", type=int, default=-1,
                     help="Limit generated reasoning tokens on Qwen4 chat requests (-1 is unlimited)")
     ap.add_argument("--session-slots", type=int, default=0,
@@ -69,6 +70,10 @@ def main():
     ap.add_argument("--idle-timeout", type=float, default=0.0,
                     help="Unload the model after this many seconds without a request; the next request "
                          "loads it again (default 0: off)")
+    ap.add_argument("--keep-conversations", choices=("off", "unload"), default="unload",
+                    help="unload: write the live and the parked conversations to --cache-dir while the model is "
+                         "unloaded, so that they are not read again; off: lose them. An empty --cache-dir "
+                         "acts like off (default: unload)")
     ap.add_argument("--max-tokens", type=int, default=0,
                     help="completion tokens when a request omits max_tokens, like llama-server -n "
                          "(default 0: to the end of the context)")
