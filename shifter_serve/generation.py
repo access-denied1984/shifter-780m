@@ -817,7 +817,7 @@ class Model:
         return s
 
     def compute_splits(self, body, ids, prep_ctx=None):
-        """Return (split, sys_split, query_split) token boundaries for prefix caching."""
+        """Return (split, sys_split, query_split, preuser_split) token boundaries for prefix caching."""
         if prep_ctx is not None:
             msgs, sentinels = prep_ctx[0], prep_ctx[1]
         else:
@@ -829,6 +829,16 @@ class Model:
         if self.is_inkling and not preserve:
             msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} if m.get("role") == "assistant" else m
                     for m in msgs]
+
+        def before_user(n):
+            """Tokens before the user message msgs[n], or None if they are not a prefix of ids. A stand-in is
+            rendered in its place, because templates may render what comes before the last question differently."""
+            sentinel = "__SHIFTER_USER_SPLIT__"
+            probe = self.template.render(messages=msgs[:n] + [{"role": "user", "content": sentinel}],
+                                         tools=tools, add_generation_prompt=False, **kwargs)
+            marker = ("<|message_user|><|content_text|>" if self.is_inkling else "<|im_start|>user\n") + sentinel
+            s, _ = self._encode_with_sentinels(probe[:max(0, probe.rfind(marker))], sentinels)
+            return len(s) if 0 < len(s) < len(ids) and ids[:len(s)] == s else None
 
         split = None
         try:
@@ -847,23 +857,13 @@ class Model:
             while first_non_sys < len(msgs) and msgs[first_non_sys].get("role") in ("system", "developer"):
                 first_non_sys += 1
             if first_non_sys > 0 or tools:
-                sentinel = "__SHIFTER_SYS_SPLIT__"
-                probe = self.template.render(
-                    messages=msgs[:first_non_sys] + [{"role": "user", "content": sentinel}],
-                    tools=tools, add_generation_prompt=False, **kwargs,
-                )
-                marker = ("<|message_user|><|content_text|>" if self.is_inkling else "<|im_start|>user\n") + sentinel
-                idx = probe.rfind(marker)
-                if idx > 0:
-                    s, _ = self._encode_with_sentinels(probe[:idx], sentinels)
-                    if 0 < len(s) < len(ids) and ids[:len(s)] == s:
-                        sys_split = len(s)
+                sys_split = before_user(first_non_sys)
         except Exception:
             pass
 
         query_split = None
+        last_q = -1
         try:
-            last_q = -1
             for i in range(len(msgs) - 1, -1, -1):
                 if msgs[i].get("role") == "user":
                     c = msgs[i].get("content")
@@ -872,7 +872,8 @@ class Model:
                     last_q = i
                     break
             if 0 <= last_q < len(msgs) - 1:
-                q_str = self.template.render(messages=msgs[:last_q + 1], tools=tools,
+                # In a tool round: before the last message, which some clients change with every request.
+                q_str = self.template.render(messages=msgs[:-1], tools=tools,
                                              add_generation_prompt=False, **kwargs)
                 q, _ = self._encode_with_sentinels(q_str, sentinels)
                 if 0 < len(q) < len(ids) and ids[:len(q)] == q:
@@ -880,14 +881,11 @@ class Model:
         except Exception:
             pass
 
+        # Before the last question, not before the last tool result: that is the message a user edits.
         preuser_split = None
         try:
-            if len(msgs) > 1:
-                pre_str = self.template.render(messages=msgs[:-1], tools=tools,
-                                               add_generation_prompt=False, **kwargs)
-                p, _ = self._encode_with_sentinels(pre_str, sentinels)
-                if 0 < len(p) < len(ids) and ids[:len(p)] == p:
-                    preuser_split = len(p)
+            if last_q > 0:
+                preuser_split = before_user(last_q)
         except Exception:
             pass
 
