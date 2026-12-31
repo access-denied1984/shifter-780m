@@ -1,6 +1,7 @@
 """Startup and CLI wiring for the shifter-780m HTTP server."""
 
 import argparse
+import math
 import os
 import sys
 import time
@@ -65,6 +66,9 @@ def main():
     ap.add_argument("--worker-stall-timeout", type=float, default=0.0,
                     help="Kill and restart the engine worker after this many seconds without any reply "
                          "or progress while a request is pending (default 0: off)")
+    ap.add_argument("--idle-timeout", type=float, default=0.0,
+                    help="Unload the model after this many seconds without a request; the next request "
+                         "loads it again (default 0: off)")
     ap.add_argument("--max-tokens", type=int, default=0,
                     help="completion tokens when a request omits max_tokens, like llama-server -n "
                          "(default 0: to the end of the context)")
@@ -122,6 +126,8 @@ def main():
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")
+    if not 0 <= args.idle_timeout < math.inf:
+        ap.error("--idle-timeout must be a finite number >= 0")
     generation.DEFAULT_SAMPLING.update(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k)
     generation.DEFAULT_MAX_TOKENS = args.max_tokens
     try:

@@ -248,7 +248,7 @@ class TestTokenTableIsResent(unittest.TestCase):
     def test_set_token_table_sends_it_when_the_worker_can_use_it(self):
         sent = []
         e = serve_engine.Engine.__new__(serve_engine.Engine)
-        e.caps = {"tool_grammar": True}
+        e.caps, e.lock = {"tool_grammar": True}, threading.Lock()
         e.call = lambda **kw: sent.append(kw) or {"ok": True}
         e.set_token_table([b"a", b"<x>"], [1])
         self.assertEqual(sent, [{"op": "token_table", "bytes_b64": ["YQ==", "PHg+"], "special": [1]}])
@@ -262,7 +262,7 @@ class TestTokenTableIsResent(unittest.TestCase):
 
     def test_a_refused_table_turns_the_grammar_off_instead_of_failing(self):
         e = serve_engine.Engine.__new__(serve_engine.Engine)
-        e.caps = {"tool_grammar": True}
+        e.caps, e.lock = {"tool_grammar": True}, threading.Lock()
 
         def refuse(**kw):
             raise serve_engine.WorkerInputError("bad table")

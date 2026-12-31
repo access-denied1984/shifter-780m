@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler
 
 from shifter_serve.engine import (
     ClientGone,
+    NotEnoughMemory,
     Preempted,
     SlotBusy,
     SlotRestoreError,
@@ -175,7 +176,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"id": self.model.name, "object": "model", "owned_by": "local",
                  "max_model_len": self.model.engine.capacity}]})
         elif api_path(self.path) in ("/health", ""):
-            self.send_json(200, {"status": "ok"})
+            self.send_json(200, {"status": "ok", "loaded": self.model.engine.loaded})
         elif _is_slots_request(self.path):
             # llama.cpp-compatible slots endpoint. shifter runs one sequence at
             # a time, so this is always a single slot.
@@ -220,6 +221,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.responses_post(body)
             elif path.startswith("/slots/"):
                 self.slots_post(body, path)
+            elif path == "/unload":
+                if self.model.engine.unload():
+                    self.send_json(200, {"loaded": False})
+                else:
+                    self._send_error(503, "the model is in use", "unavailable_error")
             else:
                 self.send_json(404, {"error": {"message": "not found"}})
                 return
@@ -238,6 +244,8 @@ class Handler(BaseHTTPRequestHandler):
             failure = "disconnects"
         except (ValueError, KeyError, TypeError) as e:
             self._send_error(400, str(e), "invalid_request_error")
+        except NotEnoughMemory as e:
+            self._send_error(503, str(e), "unavailable_error")
         except Exception as e:  # engine failure or any other server fault
             self._send_error(500, str(e), "server_error")
         finally:
@@ -303,6 +311,8 @@ class Handler(BaseHTTPRequestHandler):
                 "server_error")
         except SlotRestoreError as e:
             err(400, "Unable to restore slot: " + str(e), "invalid_request_error")
+        except NotEnoughMemory as e:
+            err(503, str(e), "unavailable_error")
         except (WorkerFailure, OSError) as e:
             err(500, str(e), "server_error")
 

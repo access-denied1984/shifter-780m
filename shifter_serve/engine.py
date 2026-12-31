@@ -110,6 +110,10 @@ class WorkerFailure(RuntimeError):
     """The worker died, its pipes broke, or it reported an unsafe error."""
 
 
+class NotEnoughMemory(RuntimeError):
+    """The unloaded model does not fit in the memory available now."""
+
+
 class GpuOutOfMemory(RuntimeError):
     """The worker could not allocate GPU memory; what happens next depends on the op."""
 
@@ -140,7 +144,7 @@ class Engine:
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
-                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0, device=""):
+                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0, device="", idle_timeout=0.0):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
@@ -204,6 +208,10 @@ class Engine:
         self.kv_row_bytes = 512
         self.caps = {}
         self.token_table = None  # {"bytes_b64", "special"}: resent to every replacement worker
+        self.idle_timeout = float(idle_timeout)
+        self.load_mib = 0.0      # system memory the last load took
+        self.unloaded_mib = 0.0  # what loading the unloaded model needs; 0 = unknown, or not unloaded
+        self.load_s = 0.0        # time the current run spent loading the model
         self._spawn()
         if self.kv_row_bytes != 512:
             # A snapshot only loads into an engine with the KV format that wrote it (Q8 or Q4).
@@ -212,9 +220,18 @@ class Engine:
             threading.Thread(target=self._stall_watchdog, daemon=True).start()
         if self.cache_dir:
             self._load_disk_cache()
+        self.last_used = time.monotonic()
+        if self.idle_timeout > 0:
+            threading.Thread(target=self._idle_loop, daemon=True).start()
+
+    @property
+    def loaded(self):
+        """True while a worker runs and has finished starting (`p` is set before its hello arrives)."""
+        return self.p is not None and self.broken_reason is None
 
     def _spawn(self):
         """Start the worker and consume its startup hello."""
+        free = _mem_available_mib()
         try:
             self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       text=True, bufsize=1)
@@ -230,6 +247,7 @@ class Engine:
             self.kv_budget = self.kv_budget_arg if self.kv_budget_arg > 0 else self.capacity
             # Optional protocol features: a stale binary only loses what needs them.
             self.caps = dict(hello.get("caps") or {})
+            self.load_mib = (free or 0) - (_mem_available_mib() or 0)
             if self.token_table is not None and self.caps.get("tool_grammar"):
                 self._send_token_table(self._request)
         except WorkerInputError as e:
@@ -282,12 +300,8 @@ class Engine:
             except (OSError, ValueError):
                 pass
 
-    def _recover(self, reason):
-        """Retire the failed worker, start a replacement and drop state it owned.
-
-        Callers hold Engine.lock; the generation advances even if the restart
-        fails, and the failed request is not replayed.
-        """
+    def _drop_worker(self, reason):
+        """Retire the worker and drop state it owned. Callers hold Engine.lock."""
         self.generation += 1
         self.tokens = []
         self.active = {}
@@ -301,6 +315,14 @@ class Engine:
         self._retire_worker()
         self.broken_reason = str(reason)
         sys.stderr.write(f"engine: retired worker ({reason})\n")
+
+    def _recover(self, reason):
+        """Retire the failed worker and start a replacement.
+
+        Callers hold Engine.lock; the generation advances even if the restart
+        fails, and the failed request is not replayed.
+        """
+        self._drop_worker(reason)
         try:
             self._spawn()
         except WorkerFailure as e:
@@ -327,7 +349,8 @@ class Engine:
         """Give the worker (and every replacement) the token bytes its tool-call grammar matches."""
         self.token_table = {"bytes_b64": [base64.b64encode(b).decode() for b in table], "special": list(special)}
         if self.caps.get("tool_grammar"):
-            self._send_token_table(self.call)
+            with self.lock:  # the idle thread may already be running
+                self._send_token_table(self.call)
 
     def _send_token_table(self, send):
         """A worker that refuses the table goes on without the tool-call grammar."""
@@ -342,9 +365,7 @@ class Engine:
 
     def call(self, **req):
         if self.p is None:
-            self._recover("engine process is not running")
-            if self.p is None:
-                raise WorkerFailure(self.broken_reason or "engine process is not running")
+            self._reload()
         try:
             msg = self._request(**req)
             missing = [f for f in NEEDED_REPLY_FIELDS.get(req.get("op"), ()) if f not in msg]
@@ -378,6 +399,56 @@ class Engine:
         except WorkerFailure as e:
             self._recover(e)
             raise
+
+    # --- unloading the idle model ---
+
+    def _idle_loop(self):
+        while True:
+            left = self.last_used + self.idle_timeout - time.monotonic()
+            time.sleep(min(left, 3600) if left > 0 else 1.0)  # overdue: a request is running or the model is unloaded
+            if self.p is not None:
+                self.unload(self.idle_timeout)
+
+    def unload(self, idle=0.0):
+        """Stop the worker to free the model's memory; the next call() starts it again.
+
+        Returns False, with the worker still running, when the engine is busy, a request
+        is waiting, or the last one ended less than `idle` seconds ago."""
+        t0 = time.monotonic()
+        if not self.lock.acquire(blocking=False):
+            return False
+        try:
+            if self.fg_waiting > 0 or t0 - self.last_used < idle:
+                return False
+            if self.p is None:
+                return True
+            free = _mem_available_mib()
+            try:  # a clean exit writes the Vulkan pipeline cache, SIGTERM does not
+                self.p.stdin.close()
+                self.p.wait(timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # _retire_worker terminates it
+            self._drop_worker("unloaded")
+            # The smaller of two measurements, so that neither a program started meanwhile nor memory
+            # that MemAvailable does not count (VRAM) makes the check in _reload() refuse a model that fits.
+            self.unloaded_mib = min(self.load_mib, (_mem_available_mib() or 0) - (free or 0))
+            return True
+        finally:
+            self.lock.release()
+
+    def _reload(self):
+        """Start a worker again after an unload or a failed restart."""
+        free = _mem_available_mib()
+        if free is not None and free < self.unloaded_mib:
+            raise NotEnoughMemory(f"the model is unloaded and needs {self.unloaded_mib:.0f} MiB to load again, "
+                                  f"but only {free:.0f} MiB of memory is available")
+        t0 = time.monotonic()
+        self._recover("engine process is not running")
+        self.last_used = time.monotonic()
+        self.load_s += self.last_used - t0
+        if self.p is None:
+            raise WorkerFailure(self.broken_reason or "engine process is not running")
+        self.unloaded_mib = 0.0
 
     def begin_fg_wait(self):
         with self._fg_wait_lock:
@@ -439,7 +510,7 @@ class Engine:
             if not tokens:
                 # The worker refuses empty snapshots (pos == 0); llama.cpp would
                 # save an empty state, shifter cannot.
-                raise SlotSaveError("the slot holds no conversation")
+                raise SlotSaveError("the model is not loaded" if self.p is None else "the slot holds no conversation")
             slot = self._action_slot()
             res = self.call(op="snapshot", slot=slot, kv=True)
             if not res.get("ok"):
@@ -504,6 +575,7 @@ class Engine:
             self.live_owner = "active"
             self.fg_saved_tokens = None
             self.call(op="free_snapshot", slot=slot)
+            self.last_used = time.monotonic()
             return len(tokens), os.path.getsize(kv_path) + os.path.getsize(meta_path)
         finally:
             self.lock.release()
@@ -516,7 +588,8 @@ class Engine:
         try:
             self.ensure_active_live()
             n_erased = len(self.tokens)
-            self.call(op="reset")
+            if self.p is not None:  # call() would load an unloaded model
+                self.call(op="reset")
             self.tokens = []
             self.active = {}
             self.prompt_snapshot = None
